@@ -655,12 +655,14 @@ void TestFtmsHoming::test_stationary_drift_guard() {
   int32_t center, uncertainty;
   TEST_ASSERT_TRUE(map.estimateHalf(100, center, uncertainty));
   TEST_ASSERT_FALSE(map.estimateHalf(8, center, uncertainty));
+  TEST_ASSERT_EQUAL_INT32(300, map.stepsPerLevel());  // 150 steps per half level
+  TEST_ASSERT_EQUAL_INT32(0, FtmsCalibration::Map{}.stepsPerLevel());
   // Start cooldown through a real correction, including across clock rollover.
   auto primeCooldown = [&](FtmsCalibration::DriftGuard& guard, uint32_t end) {
     for (uint32_t elapsed = 0; elapsed <= FtmsCalibration::STABLE_MS; elapsed += 1000) {
       const uint32_t time = end - FtmsCalibration::STABLE_MS + elapsed;
       const int correction = guard.correction(map, time, time, 50, center - 500, true);
-      TEST_ASSERT_EQUAL_INT(elapsed == FtmsCalibration::STABLE_MS ? 500 : 0, correction);
+      TEST_ASSERT_EQUAL_INT(elapsed == FtmsCalibration::STABLE_MS ? 160 : 0, correction);  // 500 - deadband 340: to its edge
     }
   };
   for (int scenario = 0; scenario < 9; ++scenario) {
@@ -678,7 +680,9 @@ void TestFtmsHoming::test_stationary_drift_guard() {
       if (scenario == 8 && time >= 59000 && time <= 66000) eligible = false;
       total += guard.correction(map, time, stamp, resistance, position, eligible);
     }
-    TEST_ASSERT_EQUAL_INT(scenario == 0 ? 500 : (scenario == 2 ? 650 : (scenario == 5 ? 5000 : 0)), total);
+    // The position never moves here: 0 corrects to the edge again, 2 averages R50.5, 5 is a confirmed larger offset.
+    TEST_ASSERT_EQUAL_INT(scenario == 0 ? 160 : (scenario == 2 ? 310 : (scenario == 5 ? 5000 : 0)), total);
+    if (scenario == 0 || scenario == 5) TEST_ASSERT_EQUAL_INT(scenario == 5, guard.rebased());
   }
   FtmsCalibration::DriftGuard wrapped;
   uint32_t start = UINT32_MAX - 5000;
@@ -686,7 +690,30 @@ void TestFtmsHoming::test_stationary_drift_guard() {
   int total = 0;
   for (uint32_t elapsed = 0; elapsed <= 70000; elapsed += 1000)
     total += wrapped.correction(map, start + elapsed, start + elapsed, 50, center + 500, true);
-  TEST_ASSERT_EQUAL_INT(-500, total);
+  TEST_ASSERT_EQUAL_INT(-160, total);
+  TEST_ASSERT_EQUAL_INT(100, wrapped.resistance2());
+  // Two riding states whose map estimates disagree by 1.2 levels (Nov 29) settle into one frame: the first sync goes
+  // to the deadband edge, and neither state asks for another however long they alternate.
+  FtmsCalibration::DriftGuard alternating;
+  int32_t frame = 0, syncs = 0;  // steps added to the coordinate so far
+  uint32_t time = 1000;
+  for (int visit = 0; visit < 12; ++visit) {
+    const int32_t wanted = visit % 2 ? 360 : 0;  // each state's own map-centre frame
+    for (int second = 0; second < 90; ++second, time += 1000) {
+      const int moved = alternating.correction(map, time, time, 50, center - wanted + frame, true);
+      if (moved) { frame += moved; ++syncs; TEST_ASSERT_FALSE(alternating.rebased()); }
+    }
+  }
+  TEST_ASSERT_EQUAL_INT32(1, syncs);
+  TEST_ASSERT_EQUAL_INT32(20, frame);  // 360 - 340
+  // The boundary: two deadbands still goes to the edge, one step more rebases whole.
+  for (int extra : {0, 1}) {
+    FtmsCalibration::DriftGuard edge;
+    int moved = 0;
+    for (uint32_t at = 1000; at <= 40000; at += 1000) moved += edge.correction(map, at, at, 50, center + 2 * 340 + extra, true);
+    TEST_ASSERT_EQUAL_INT(extra ? -681 : -340, moved);
+    TEST_ASSERT_EQUAL_INT(extra, edge.rebased());
+  }
 }
 
 void TestFtmsHoming::test_sparse_noisy_observations() {
