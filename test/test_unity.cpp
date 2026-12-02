@@ -176,6 +176,14 @@ void setup() {
     RUN_TEST(test.test_packet_validation);
   }
 
+  {
+    TestCentralLinkSubscribers test;
+    RUN_TEST(test.test_records_and_reports_subscriptions);
+    RUN_TEST(test.test_resubscribe_and_unsubscribe);
+    RUN_TEST(test.test_disconnect_forgets_only_that_link);
+    RUN_TEST(test.test_full_table);
+  }
+
   UNITY_END();
 }
 

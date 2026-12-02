@@ -153,3 +153,11 @@ class TestVirtualGearing {
   static void test_offset_overflow();
   static void test_packet_validation();
 };
+
+class TestCentralLinkSubscribers {
+ public:
+  static void test_records_and_reports_subscriptions(void);
+  static void test_resubscribe_and_unsubscribe(void);
+  static void test_disconnect_forgets_only_that_link(void);
+  static void test_full_table(void);
+};
