@@ -54,7 +54,7 @@ void BLE_Cycling_Power_Service::update() {
   // Notify the cycling power measurement characteristic
   // Need to set the value before notifying so that read works correctly.
   cyclingPowerMeasurementCharacteristic->setValue(byteArray.data(), byteArrayLength);
-  cyclingPowerMeasurementCharacteristic->notify();
+  spinBLEServer.notifyAll(cyclingPowerMeasurementCharacteristic);
 
   // Also notify DirCon TCP clients
   DirConManager::notifyCharacteristic(NimBLEUUID(CYCLINGPOWERSERVICE_UUID), cyclingPowerMeasurementCharacteristic->getUUID(), byteArray.data(), byteArrayLength);
