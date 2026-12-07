@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - WiFi now uses station mode. Configure credentials from the companion app. The firmware no longer runs an HTTP server, WebSocket logger, or access point.
 - Status page debug log keeps the newest entries when full (it was discarding 10 of every 11 new lines after the first 1,000) and holds up to 6,000 lines so "Save Log" covers a whole ride; the page still renders the newest 1,000.
 - ESP32-S3: keep the web interface, DirCon and motor loop responsive while USB is plugged into a computer that is not reading the serial port. Serial log output is now dropped instead of waiting up to two seconds per write.
+- Stationary FTMS position sync: an error of up to two deadbands moves the position frame only to the near edge of the deadband, and table trust is kept for an edge correction of up to two levels up or one level down. Stops two nearby resistance states from alternating syncs (and the cautious ERG seek after each reset).
 
 ### Hardware
 

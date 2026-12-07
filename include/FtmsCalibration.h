@@ -25,6 +25,10 @@ constexpr uint32_t STABLE_MS = 10000;
 constexpr uint32_t OFFSET_STABLE_MS = 30000;
 constexpr uint32_t INTERVAL_MS = 60000;
 constexpr uint32_t FRESH_MS = 2500;
+// A deadband-edge position sync of up to this many levels keeps ERG's power table trusted (Stepper.cpp syncFtmsPosition).
+// A downward sync leaves every table position physically higher, so a direct climb would overshoot by it: one level.
+constexpr int TABLE_TRUST_SYNC_LEVELS = 2;
+constexpr int TABLE_TRUST_SYNC_LEVELS_DOWN = 1;
 
 inline uint32_t checksum(const uint8_t* bytes, size_t size) {
   uint32_t hash = 2166136261u;
@@ -59,6 +63,11 @@ struct Map {
     return true;
   }
   bool matches(uint32_t device, int32_t range) const { return valid() && source == device && maximum == range; }
+  // Mean motor steps per whole resistance level across the map (level2 holds twice the resistance); 0 if invalid.
+  int32_t stepsPerLevel() const {
+    if (!valid()) return 0;
+    return static_cast<int32_t>((static_cast<int64_t>(position[COUNT - 1]) - position[0]) * 2 / (level2[COUNT - 1] - level2[0]));
+  }
 
   // Interpolate only inside measured support. A full local level covers the
   // two quantized observations; 40 extra steps is a policy allowance for noise.
@@ -167,10 +176,21 @@ class DriftGuard {
     haveCorrection_ = true;
     tracking_ = false;
     state_ = State::Corrected;
+    resistance2_ = resistance2;
+    // An error beyond two deadbands (a slipped, reseated or hand-turned knob) rebases to the map. A smaller one moves
+    // only to the near edge of the deadband: two riding states whose map estimates disagree by up to two deadbands
+    // then share one frame, instead of each rebasing to its own centre in turn (Nov 29: -268, +280, -269 steps, a
+    // minute apart). What stays uncorrected is never more than the deadband already tolerates.
+    rebased_ = error > 2LL * uncertainty || error < -2LL * uncertainty;
+    if (!rebased_) error += error > 0 ? -uncertainty : uncertainty;
     return static_cast<int>(error); // Both coordinates are positive, bounded int32 values.
   }
+  // About the last non-zero correction: whether it rebased to the map centre, and the averaged twice-resistance it used.
+  bool rebased() const { return rebased_; }
+  int resistance2() const { return resistance2_; }
  private:
-  bool tracking_ = false, haveCorrection_ = false;
+  bool tracking_ = false, haveCorrection_ = false, rebased_ = false;
+  int resistance2_ = 0;
   State state_ = State::Ineligible;
   uint32_t since_ = 0, lastCorrection_ = 0, timestamp_ = 0, sum_ = 0;
   int low_ = 0, high_ = 0;
