@@ -40,7 +40,7 @@ Once you have these materials, you can follow the [these instructions](https://g
 
 Open SS2kConfigApp and connect to the trainer. For a new or factory-reset trainer, start with Bluetooth. When the app prompts you, press and hold both shifters together for two seconds. The app can now read settings, configure WiFi and install firmware. Each additional phone or computer pairs separately.
 
-The saved pairing works over Bluetooth and over DirCon on the same WiFi network. It survives reboots and firmware updates. To remove one pairing, connect with that app and choose **Forget**. A factory reset clears all pairings and settings. Workout apps can still use standard trainer services such as FTMS without pairing with SS2kConfigApp.
+The saved pairing works over Bluetooth and over DirCon on the same WiFi network. It survives reboots and firmware updates. The trainer remembers eight companion apps. Pairing a ninth replaces the app that has gone the longest without connecting. To use that app again, pair it with the shifters. To remove one pairing manually, connect with that app and choose **Forget**. A factory reset clears all pairings and settings. Workout apps can still use standard trainer services such as FTMS without pairing with SS2kConfigApp.
 
 ## Features
 

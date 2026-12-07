@@ -103,46 +103,68 @@ struct Nvs {
   }
   bool open() { return nvs_open("ss2k-pairs", NVS_READWRITE, &handle) == ESP_OK; }
 };
-// Treat corrupt or inaccessible data as a storage failure. Never silently
-// evict a working pairing or turn failure to read into a successful forget.
-bool bondSlot(nvs_handle_t handle, const uint8_t* id, Bond& found, char (&name)[8], bool& exists) {
-  int freeSlot = -1;
-  for (unsigned i = 0; i < maxBonds; ++i) {
-    snprintf(name, sizeof(name), "key%u", i);
-    size_t size = sizeof(found);
-    auto err    = nvs_get_blob(handle, name, &found, &size);
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
-      if (freeSlot < 0) freeSlot = i;
-      continue;
-    }
-    if (err != ESP_OK || size != sizeof(found)) return false;
-    if (!memcmp(found.id, id, 8)) {
-      exists = true;
-      return true;
-    }
-  }
-  exists = false;
-  if (freeSlot >= 0)
-    snprintf(name, sizeof(name), "key%u", unsigned(freeSlot));
-  else
-    name[0] = 0;
-  return true;
-}
-enum class BondOp { Read, Save, Forget };
+// A single NVS blob replacement commits the credential and its recency together.
+// Legacy slots contain only Bond. They tie for oldest in slot order until used.
+struct StoredBond {
+  Bond bond;
+  uint64_t sequence;
+  ~StoredBond() { mbedtls_platform_zeroize(this, sizeof(*this)); }
+};
+static_assert(sizeof(StoredBond) == sizeof(Bond) + sizeof(uint64_t));
+enum class BondOp { Read, Save, Touch, Forget };
 enum class BondResult { Ok, Unknown, StorageError };
+void clearBondPeers(const uint8_t* id);
 BondResult storeBond(BondOp op, Bond& bond) {
   Nvs db;
-  Secret scratch;
-  char name[8];
-  bool exists = false;
-  if (!db.open() || !bondSlot(db.handle, bond.id, scratch.bond, name, exists)) return BondResult::StorageError;
-  if (op == BondOp::Read) {
-    if (exists) bond = scratch.bond;
-    return exists ? BondResult::Ok : BondResult::Unknown;
+  if (!db.open()) return BondResult::StorageError;
+  StoredBond record;
+  uint64_t oldest = UINT64_MAX, newest = 0, matchedSequence = 0;
+  char freeSlot = 0, oldestSlot = 0, matchedSlot = 0;
+  uint8_t oldestId[sizeof(bond.id)];
+  char name[] = "key0";
+  static_assert(maxBonds <= 10);
+  for (unsigned i = 0; i < maxBonds; ++i) {
+    name[3] = '0' + i;
+    size_t size = sizeof(record);
+    auto err = nvs_get_blob(db.handle, name, &record, &size);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+      if (!freeSlot) freeSlot = name[3];
+      continue;
+    }
+    if (err != ESP_OK || (size != sizeof(Bond) && size != sizeof(record))) return BondResult::StorageError;
+    if (size == sizeof(Bond)) record.sequence = 0;
+    if (!memcmp(bond.id, record.bond.id, sizeof(bond.id))) {
+      if (op == BondOp::Read) {
+        bond = record.bond;
+        return BondResult::Ok;
+      }
+      if (op == BondOp::Forget)
+        return nvs_erase_key(db.handle, name) == ESP_OK && nvs_commit(db.handle) == ESP_OK ? BondResult::Ok : BondResult::StorageError;
+      if (op == BondOp::Save) return BondResult::StorageError;
+      if (mbedtls_ct_memcmp(bond.key, record.bond.key, sizeof(bond.key))) return BondResult::Unknown;
+      matchedSlot = name[3];
+      matchedSequence = record.sequence;
+    }
+    newest = std::max(newest, record.sequence);
+    if (!oldestSlot || record.sequence < oldest) {
+      oldest = record.sequence;
+      oldestSlot = name[3];
+      memcpy(oldestId, record.bond.id, sizeof(oldestId));
+    }
   }
-  if (op == BondOp::Forget) return exists && nvs_erase_key(db.handle, name) == ESP_OK && nvs_commit(db.handle) == ESP_OK ? BondResult::Ok : BondResult::StorageError;
-  // A second pairing must never silently replace another app's credentials.
-  return !exists && name[0] && nvs_set_blob(db.handle, name, &bond, sizeof(bond)) == ESP_OK && nvs_commit(db.handle) == ESP_OK ? BondResult::Ok : BondResult::StorageError;
+  if (op == BondOp::Save) {
+    name[3] = freeSlot ? freeSlot : oldestSlot;
+  } else {
+    if (!matchedSlot) return BondResult::Unknown;
+    if (matchedSequence && matchedSequence == newest) return BondResult::Ok;
+    name[3] = matchedSlot;
+  }
+  if (newest == UINT64_MAX) return BondResult::StorageError;
+  record.bond = bond;
+  record.sequence = newest + 1;
+  if (nvs_set_blob(db.handle, name, &record, sizeof(record)) != ESP_OK || nvs_commit(db.handle) != ESP_OK) return BondResult::StorageError;
+  if (op == BondOp::Save && !freeSlot) clearBondPeers(oldestId);
+  return BondResult::Ok;
 }
 const mbedtls_md_info_t* sha() { return mbedtls_md_info_from_type(MBEDTLS_MD_SHA256); }
 int randomBytes(void*, unsigned char* out, size_t n) {
@@ -208,6 +230,10 @@ void clear(Peer& p) {
   p.request       = {};
   p.outbound.reset();
   p.sent = p.sendIndex = 0;
+}
+void clearBondPeers(const uint8_t* id) {
+  for (auto& other : peers)
+    if (other.secret && !memcmp(other.secret->bond.id, id, sizeof(Bond::id))) clear(other);
 }
 bool send(Peer& p, const Bytes& packet, Bytes* immediate) {
   if (!isAlive(p.id, p.generation) || packet.empty()) return false;
@@ -353,9 +379,7 @@ void dataPacket(Peer& p, const uint8_t* packet, size_t n, Bytes* immediate, bool
     }
     bool removed = storeBond(BondOp::Forget, p.secret->bond) == BondResult::Ok;
     seal(p, {static_cast<uint8_t>(removed ? SS2K_SUCCESS : SS2K_ERROR), SS2K_ID_FORGET_PEER}, immediate);
-    if (removed)
-      for (auto& other : peers)
-        if (other.secret && !memcmp(other.secret->bond.id, id, 8)) clear(other);
+    if (removed) clearBondPeers(id);
     return;
   }
   Bytes reply;
@@ -453,6 +477,12 @@ void process(Peer& p, const uint8_t* data, size_t n, Bytes* immediate) {
     if (!proof(*p.secret, "client", true, expected) || mbedtls_ct_memcmp(expected, data + 1, 16) || !proof(*p.secret, "ready", true, ready.data() + 1)) {
       clear(p);
       error(1);
+      return;
+    }
+    const auto result = storeBond(BondOp::Touch, p.secret->bond);
+    if (result != BondResult::Ok) {
+      clear(p);
+      error(result == BondResult::Unknown ? 3 : 5);
       return;
     }
     {
