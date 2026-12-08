@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Power-table learning, ERG lookups, and estimated watts now compensate for estimated flywheel temperature on all bikes. Saved and imported table entries use 110°F as their reference.
+- Room Temperature in Basic settings sets the flywheel model's ambient temperature in whole degrees Fahrenheit (32–110°F, default 72°F).
 - Firmware releases include a signed manifest for automatic downloads and detached signatures for manual ESP32 and ESP32-S3 application updates.
 
 ### Changed

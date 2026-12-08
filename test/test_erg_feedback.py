@@ -29,6 +29,7 @@ HARNESS = r'''
 #include <string>
 #include <vector>
 #include "ERG_Mode.h"
+#include "FlywheelTemperature.h"
 #include "ByteUtils.h"
 uint32_t clockMs = 100;
 std::vector<std::string> logs;
@@ -50,7 +51,8 @@ struct SS2K {
   bool stepperIsRunning=false, resetPowerTableFlag=false;
   int32_t getCurrentPosition() { return current; }
   int32_t getTargetPosition() { return target; }
-  bool usePowerTableForPower() { return false; }
+  bool tablePower=false;
+  bool usePowerTableForPower() { return tablePower; }
 } motor;
 SS2K* ss2k = &motor;
 struct { bool connectedPM=true; } spinBLEClient;
@@ -59,6 +61,8 @@ struct { void remove(const char*) {} } LittleFS;
 void PowerBuffer::reset() { for(auto& entry:powerEntry) entry.readings=0; }
 int PowerBuffer::getReadings() { int n=0; for(const auto& entry:powerEntry) n+=entry.readings!=0; return n; }
 struct PowerTable {
+  FlywheelTemperature flywheel;
+  int referenceWatts(int watts) const { return watts; }  // Mock surfaces are specified in live watts.
   PTData ptData;
   uint32_t positionEpoch=0;
   PTHelpers helpers;
@@ -76,7 +80,7 @@ struct PowerTable {
     return surface ? helpers.lookup(watts,cadence,ptData) : sloped ? lookupResult+(watts-155)*wattSlope+(cadence-94)*cadenceSlope : lookupResult;
   }
   bool hasErgSeekSupport() { return !surface || helpers.hasErgSeekSupport(ptData); }
-  int lookupWatts(int,int) { return 155; }
+  int lookupWatts(int,int,int* reference) { *reference=155; return 170; }
   void processPowerValue(PowerBuffer&,int,const Measurement&,bool allowed=true) { if (allowed) ++samples; }
   void setStepperMinMax() {}
   bool _save() { ++saves; assert(spinBLEServer.spinDownFlag!=1); return saveSucceeds; }
@@ -137,6 +141,25 @@ void trainTrustedLow(int sensitivity, int watts=100) {
 
 int main(int argc,char** argv) {
   assert(argc==2); std::string scenario=argv[1];
+  if(scenario=="table_heat") {
+    motor.tablePower=true;
+    // Table output is 170 W, the reference estimate is 155 W, and an
+    // independent meter (when available) supplies 300 W before scaling.
+    for(unsigned t=500;t<=1200000;t+=500) {
+      clockMs=t;
+      rtConfig->cad.setValue(80);
+      if(t<=600000)rtConfig->rawBrakePower.setValue(300);
+      controller.runERG();
+      if(t==600000)assert(std::abs(table.flywheel.discCelsius()-51.4f)<0.1f);
+    }
+    const float warm=table.flywheel.discCelsius();
+    assert(warm>43 && warm<46 && rtConfig->watts.getValue()>160);
+    // Generated watts still publish while cadence is held. Only fresh real
+    // cadence or power may sustain heat.
+    for(unsigned t=1200500;t<=8400000;t+=500) {clockMs=t;controller.runERG();}
+    assert(table.flywheel.discCelsius()<22.3f);
+    return 0;
+  }
 
 
 
@@ -1880,6 +1903,9 @@ int main(int argc,char** argv) {
 
 
 class TestErgFeedback(unittest.TestCase):
+    def test_table_power_heat_sources(self):
+        subprocess.run([str(self.exe), "table_heat"], check=True)
+
     @classmethod
     def setUpClass(cls):
         compiler = shutil.which("g++")
