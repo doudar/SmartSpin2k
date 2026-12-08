@@ -78,18 +78,22 @@ void collectAndSet(const NimBLEUUID& charUUID, const NimBLEUUID& serviceUUID, co
     }
   }
 
-  if (sensorData->hasPower() && !rtConfig->watts.getSimulate() && !ss2k->usePowerTableForPower()) {
+  if (sensorData->hasPower()) {
     if ((charUUID == PELOTON_DATA_UUID) && !((strcmp(userConfig->getConnectedPowerMeter(), NONE) == 0) || (strcmp(userConfig->getConnectedPowerMeter(), ANY) == 0))) {
       // Peloton connected but using BLE Power Meter. So skip power for Peloton UUID.
     } else {
-      int power = round(sensorData->getPower() * userConfig->getPowerCorrectionFactor());
-      if (power > 0 && power < 3000) {
-        rtConfig->watts.setValue(power);
-        spinBLEClient.connectedPM = true;
-        SENSOR_LOG_APPEND(" PW(%d)", power % 10000);
-      } else {
-        rtConfig->watts.setValue(0);
-        SENSOR_LOG_APPEND(" PW IGNORED");
+      const int raw = sensorData->getPower();
+      rtConfig->rawBrakePower.setValue(raw);
+      if (!rtConfig->watts.getSimulate() && !ss2k->usePowerTableForPower()) {
+        int power = round(raw * userConfig->getPowerCorrectionFactor());
+        if (power > 0 && power < 3000) {
+          rtConfig->watts.setValue(power);
+          spinBLEClient.connectedPM = true;
+          SENSOR_LOG_APPEND(" PW(%d)", power % 10000);
+        } else {
+          rtConfig->watts.setValue(0);
+          SENSOR_LOG_APPEND(" PW IGNORED");
+        }
       }
     }
   }

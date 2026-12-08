@@ -12,6 +12,7 @@
 #define PTDATA_LOG_TAG "PTData"
 
 #define RETURN_ERROR               INT32_MIN
+constexpr int MAX_ESTIMATED_POWER_WATTS = 4000;
 
 class PowerTableSlopeStatus {
  public:
@@ -38,7 +39,7 @@ class PowerTableSlopeStatus {
 class PowerEntry {
  public:
   int watts;
-  int resistance;
+  int liveWatts;
   float targetPosition;
   int cad;
   int readings;
@@ -48,7 +49,7 @@ class PowerEntry {
     this->targetPosition = 0;
     this->cad            = 0;
     this->readings       = 0;
-    this->resistance     = 0;
+    this->liveWatts      = 0;
   }
 };
 
@@ -70,7 +71,7 @@ class PowerBuffer {
   bool seenReport = false, stable = false;
   int32_t minimumPosition = 0, maximumPosition = 0;
   int minimumCadence = 0, maximumCadence = 0;
-  void set(int i, int watts, int cadence, int32_t position);
+  void set(int i, int liveWatts, int referenceWatts, int cadence, int32_t position);
   void clearSamples();
   void reset();
   int getReadings();
