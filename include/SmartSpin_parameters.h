@@ -115,7 +115,6 @@ class RuntimeParameters {
 
  public:
   Measurement watts;
-  Measurement rawBrakePower;  // Independent heat input, including while the table supplies live watts.
   Measurement hr;
   Measurement cad;
   Measurement batt;
@@ -166,7 +165,6 @@ class userParameters {
   String deviceName;
   int shiftStep;
   bool stealthChop;
-  uint8_t roomTemperatureF = DEFAULT_ROOM_TEMPERATURE_F;
   float inclineMultiplier;
   float powerCorrectionFactor;
   float ERGSensitivity;
@@ -237,13 +235,6 @@ class userParameters {
 
   void setInclineMultiplier(float im) { inclineMultiplier = im; }
   float getInclineMultiplier() { return inclineMultiplier; }
-
-  int getRoomTemperatureF() const { return roomTemperatureF; }
-  bool setRoomTemperatureF(int value) {
-    if (value < MIN_ROOM_TEMPERATURE_F || value > MAX_ROOM_TEMPERATURE_F) return false;
-    roomTemperatureF = static_cast<uint8_t>(value);
-    return true;
-  }
 
   void setPowerCorrectionFactor(float pcf) { powerCorrectionFactor = pcf; }
   float getPowerCorrectionFactor() { return powerCorrectionFactor; }

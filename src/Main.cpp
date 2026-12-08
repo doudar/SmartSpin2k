@@ -448,9 +448,8 @@ void SS2K::maintenanceLoop(void*) {
 
     if ((millis() - riderStatusLogTimer) >= RIDER_STATUS_LOG_INTERVAL_MS) {
       // Log rider status for diagnostics and ride analysis.
-      SS2K_LOG(MAIN_LOG_TAG, "W=%d C=%d H=%d G=%d R=%d P=%d->%d FLYWHEEL_EST_F=%.1f", rtConfig->watts.getValue(), rtConfig->cad.getValue(), rtConfig->hr.getValue(),
-               rtConfig->getShifterPosition(), rtConfig->resistance.getValue(), ss2k->getCurrentPosition(), ss2k->getTargetPosition(),
-               powerTable->flywheel.discCelsius(userConfig->getRoomTemperatureF()) * 1.8f + 32);
+      SS2K_LOG(MAIN_LOG_TAG, "W=%d C=%d H=%d G=%d R=%d P=%d->%d", rtConfig->watts.getValue(), rtConfig->cad.getValue(), rtConfig->hr.getValue(),
+               rtConfig->getShifterPosition(), rtConfig->resistance.getValue(), ss2k->getCurrentPosition(), ss2k->getTargetPosition());
       if (stepper && ss2k->stepperIsRunning) {
         SS2K_LOG(MAIN_LOG_TAG, "MOTOR_MEM STACK_FREE=%d HEAP=%u HEAP_MIN=%u BLOCK=%u", stepper->stackFree(), esp_get_free_heap_size(),
                  esp_get_minimum_free_heap_size(), heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));

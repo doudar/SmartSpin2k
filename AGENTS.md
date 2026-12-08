@@ -515,9 +515,7 @@ Purpose:
 
 Data structures:
 
-- All bikes use a 110°F flywheel reference for the watt axis, including existing LittleFS tables and BLE row imports. Normalize each accepted watt sample before fitting. Raw grid helpers always take reference watts. Live forward and inverse lookups and steps-per-watt slopes convert at the table boundary.
-- `FlywheelTemperature` uses Grupetto's experimental disc/hub model and holds heat input for up to three seconds. Basic setting `roomTemperatureF` (0x39, 32–110°F, default 72°F) sets ambient. Editing it shifts the estimated temperature while preserving the accumulated rise and the 110°F table reference. Use raw sensor watts, or uncorrected table watts with fresh measured cadence when running on table power alone. The rider status log includes the disc estimate in °F.
-- `PowerEntry`: buffered sample with live watts for the stability check, reference watts for fitting, cadence, target position and reading count.
+- `PowerEntry`: raw sample with watts, cadence, target position, resistance, reading count.
 - `PowerBuffer`: fixed `POWER_SAMPLES` sample buffer used before committing a table entry.
 - `TableEntry`: stored fields `int16_t targetPosition`, `int8_t readings`, plus runtime-only fractional fitted position and publication marker. Serialize the two stored fields explicitly; never serialize the struct.
 - `PTData`: `POWERTABLE_CAD_SIZE` x `POWERTABLE_WATT_SIZE` table.

@@ -13,10 +13,9 @@
 #include <cmath>
 #include <cstdio>
 
-void PowerBuffer::set(int i, int liveWatts, int referenceWatts, int cadence, int32_t position) {
+void PowerBuffer::set(int i, int watts, int cadence, int32_t position) {
   powerEntry[i].readings       = 1;
-  powerEntry[i].liveWatts      = liveWatts;
-  powerEntry[i].watts          = referenceWatts;
+  powerEntry[i].watts          = watts;
   powerEntry[i].cad            = cadence;
   powerEntry[i].targetPosition = static_cast<float>(position) / TABLE_DIVISOR;
 }
@@ -61,9 +60,8 @@ void PowerTable::processPowerValue(PowerBuffer& buffer, int cadence, const Measu
     resetCollection("coordinate epoch changed");
     buffer.positionEpoch = positionEpoch;
   }
-  const int tableWatts = referenceWatts(sample.value);
   if (!learningAllowed || sample.simulate || !ptHelpers.cadenceIsWithinTable(cadence) || sample.value <= 10 ||
-      tableWatts >= POWERTABLE_WATT_SIZE * POWERTABLE_WATT_INCREMENT || static_cast<uint32_t>(now - sample.timestamp) > POWER_SAMPLE_MAX_AGE_MS) {
+      sample.value >= POWERTABLE_WATT_SIZE * POWERTABLE_WATT_INCREMENT || static_cast<uint32_t>(now - sample.timestamp) > POWER_SAMPLE_MAX_AGE_MS) {
     resetCollection(!learningAllowed ? "controller acquisition or table-derived power" :
                     sample.simulate ? "simulated power" : !ptHelpers.cadenceIsWithinTable(cadence) ? "cadence outside learning range" :
                     static_cast<uint32_t>(now - sample.timestamp) > POWER_SAMPLE_MAX_AGE_MS ? "stale power" : "power outside learning range");
@@ -104,14 +102,14 @@ void PowerTable::processPowerValue(PowerBuffer& buffer, int cadence, const Measu
   int minimumWatts = sample.value, maximumWatts = sample.value;
   for (const auto& entry : buffer.powerEntry) {
     if (!entry.readings) continue;
-    minimumWatts = std::min(minimumWatts, entry.liveWatts);
-    maximumWatts = std::max(maximumWatts, entry.liveWatts);
+    minimumWatts = std::min(minimumWatts, entry.watts);
+    maximumWatts = std::max(maximumWatts, entry.watts);
   }
   if (maximumWatts - minimumWatts > std::max(20, (maximumWatts + minimumWatts) * 15 / 200)) {
     resetCollection("power span");
     return;
   }
-  buffer.set(buffer.getReadings(), sample.value, tableWatts, cadence, position);
+  buffer.set(buffer.getReadings(), sample.value, cadence, position);
   buffer.lastAccepted = sample.timestamp;
   if (buffer.getReadings() == POWER_SAMPLES) {
     newEntry(buffer);
@@ -249,8 +247,8 @@ void PowerTable::newEntry(PowerBuffer& powerBuffer) {
     changedRows |= ptHelpers.enterData(ptData, cellIndex, position);
   };
   float normalizedPosition = targetPosition;
-  const int32_t lower      = ptHelpers.lookup(gridWatts - POWERTABLE_WATT_INCREMENT / 2, gridCadence, ptData);
-  const int32_t upper      = ptHelpers.lookup(gridWatts + POWERTABLE_WATT_INCREMENT / 2, gridCadence, ptData);
+  const int32_t lower      = lookup(gridWatts - POWERTABLE_WATT_INCREMENT / 2, gridCadence);
+  const int32_t upper      = lookup(gridWatts + POWERTABLE_WATT_INCREMENT / 2, gridCadence);
   if (lower != RETURN_ERROR && upper != RETURN_ERROR && upper > lower) {
     const float slope = static_cast<float>(upper - lower) / (POWERTABLE_WATT_INCREMENT * TABLE_DIVISOR);
     normalizedPosition += (gridWatts - rowWatts) * slope;

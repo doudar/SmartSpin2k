@@ -298,11 +298,11 @@ class TestProductionBikeLoop(unittest.TestCase):
         self.assertFalse(np.array_equal(instant[:, 6], delayed[:, 6]))
 
     def test_unhomed_low_target_winds_into_stop_but_homed_clamps(self):
-        # An 80 W floor keeps the 50 W unhomed minimum well outside the
-        # controller deadband even with sensor noise. Unhomed firmware keeps
+        # A 40 W floor makes 30 W at 100 RPM (raised to minWatts 50 while
+        # unhomed) unreachable. Unhomed firmware has no limits yet and keeps
         # counting pulses into the minimum stop; homed travel stops at hMin.
         workout = Workout([Segment(60, 120, 120, 85), Segment(300, 30, 30, 100)])
-        cfg = replace(BikeConfig(**PROFILE["bike"]), floor_watts_at_80rpm=80)
+        cfg = replace(BikeConfig(**PROFILE["bike"]), floor_watts_at_80rpm=40)
         unhomed, meta = run(workout, cfg, self.exe, self.folder/"unhomed", homed=False)
         homed, _ = run(workout, cfg, self.exe, self.folder/"homed")
         self.assertEqual(meta["firmware_start_steps"], 8000)
