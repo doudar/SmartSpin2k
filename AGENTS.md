@@ -515,7 +515,9 @@ Purpose:
 
 Data structures:
 
-- `PowerEntry`: raw sample with watts, cadence, target position, resistance, reading count.
+- Use the source of the accepted watts sample. A Cycling Power measurement from a standalone CPS device (no FTMS or other known bike service, excluding IC Bike) enables temperature compensation. Bike, simulated, missing and stale meter watts bypass it. Active pTab4Pwr uses corrected output and never learns its own watts. Compensated learning, lookups and slopes use a 110°F reference. Changing source resets partial learning windows, anchors and seek confidence. Per-cell source history is runtime only. Saved and imported rows retain their existing format.
+- `FlywheelTemperature` uses Grupetto's experimental disc/hub model and holds heat input for up to three seconds. Basic setting `roomTemperatureF` (0x39, 32–110°F, default 72°F) sets ambient. Editing it shifts the estimated temperature while preserving the accumulated rise and the 110°F table reference. Use fresh raw meter watts, or uncorrected table watts with fresh measured cadence in table mode. The rider log appends `FT` in °F only while compensation is active.
+- `PowerEntry`: buffered sample with live watts for the stability check, reference watts for fitting, cadence, target position and reading count.
 - `PowerBuffer`: fixed `POWER_SAMPLES` sample buffer used before committing a table entry.
 - `TableEntry`: stored fields `int16_t targetPosition`, `int8_t readings`, plus runtime-only fractional fitted position and publication marker. Serialize the two stored fields explicitly; never serialize the struct.
 - `PTData`: `POWERTABLE_CAD_SIZE` x `POWERTABLE_WATT_SIZE` table.

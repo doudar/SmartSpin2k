@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Hardware
+
+
+## [26.12.8]
+
+### Added
+
+### Changed
+
+### Hardware
+
+
+## [26.12.7]
+
+### Added
+- Flywheel temperature compensation applies to standalone power meters and power-table output (pTab4Pwr). Bike-reported watts keep their original scale. The rider log includes `FT` in °F only while compensation is active.
+- Room Temperature in Basic settings sets the flywheel model's ambient temperature in whole degrees Fahrenheit (32–110°F, default 72°F).
 - Firmware releases include a signed manifest for automatic downloads and detached signatures for manual ESP32 and ESP32-S3 application updates.
 
 ### Changed

@@ -17,11 +17,14 @@ SensorDataFactory sensorDataFactory;
 
 void collectAndSet(const NimBLEUUID& charUUID, const NimBLEUUID& serviceUUID, const std::string& uniqueName, uint8_t* pData, size_t length) {
   bool isGrupetto = false;
+  PowerSource source = PowerSource::Bike;
   // Update the timestamp for disconnect detection
   for (size_t i = 0; i < NUM_BLE_DEVICES; i++) {
     if (spinBLEClient.myBLEDevices[i].uniqueName == uniqueName) {
       spinBLEClient.myBLEDevices[i].lastDataUpdateTime = millis();
       isGrupetto = spinBLEClient.myBLEDevices[i].isGrupetto;
+      if (spinBLEClient.myBLEDevices[i].standalonePowerMeter && charUUID == CYCLINGPOWERMEASUREMENT_UUID && serviceUUID == CYCLINGPOWERSERVICE_UUID)
+        source = PowerSource::Meter;
       break;
     }
   }
@@ -78,18 +81,22 @@ void collectAndSet(const NimBLEUUID& charUUID, const NimBLEUUID& serviceUUID, co
     }
   }
 
-  if (sensorData->hasPower() && !rtConfig->watts.getSimulate() && !ss2k->usePowerTableForPower()) {
+  if (sensorData->hasPower()) {
     if ((charUUID == PELOTON_DATA_UUID) && !((strcmp(userConfig->getConnectedPowerMeter(), NONE) == 0) || (strcmp(userConfig->getConnectedPowerMeter(), ANY) == 0))) {
       // Peloton connected but using BLE Power Meter. So skip power for Peloton UUID.
     } else {
-      int power = round(sensorData->getPower() * userConfig->getPowerCorrectionFactor());
-      if (power > 0 && power < 3000) {
-        rtConfig->watts.setValue(power);
-        spinBLEClient.connectedPM = true;
-        SENSOR_LOG_APPEND(" PW(%d)", power % 10000);
-      } else {
-        rtConfig->watts.setValue(0);
-        SENSOR_LOG_APPEND(" PW IGNORED");
+      const int raw = sensorData->getPower();
+      rtConfig->rawBrakePower.setValue(raw, source);
+      if (!rtConfig->watts.getSimulate() && !ss2k->usePowerTableForPower()) {
+        int power = round(raw * userConfig->getPowerCorrectionFactor());
+        if (power > 0 && power < 3000) {
+          rtConfig->watts.setValue(power, source);
+          spinBLEClient.connectedPM = true;
+          SENSOR_LOG_APPEND(" PW(%d)", power % 10000);
+        } else {
+          rtConfig->watts.setValue(0, source);
+          SENSOR_LOG_APPEND(" PW IGNORED");
+        }
       }
     }
   }

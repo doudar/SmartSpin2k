@@ -85,12 +85,106 @@ void monotonic(const PTData& table) {
 }
 int main(int argc, char** argv) {
   std::string scenario=argv[1]; PowerTable table; PowerBuffer buffer;
+  if(scenario=="thermal_learning" || scenario=="thermal_lookup" || scenario=="room_temperature")
+    table.flywheel.source=PowerSource::Meter;
   auto feed=[&](bool publish=true, int watts=210, int cadence=80, bool allowed=true) {
     clockMs+=1000;
-    if(publish) rtConfig->watts.setValue(watts);
+    if(publish) rtConfig->watts.setValue(std::lround(watts * table.flywheel.powerFactor()));
     table.processPowerValue(buffer,cadence,rtConfig->watts,allowed);
   };
-  if(scenario.rfind("gate_",0)==0) {
+  if(scenario=="thermal_learning") {
+    // Equivalent observed loads at 72 F and after an hour at 200 W map
+    // to the same 210 W reference bin. These inputs are independent fixtures.
+    auto collect = [&](int live) {
+      for(int i=0;i<POWER_SAMPLES+2;++i) {
+        clockMs+=1000;
+        rtConfig->watts.setValue(live,PowerSource::Meter);
+        table.processPowerValue(buffer,80,rtConfig->watts);
+      }
+    };
+    collect(229);
+    auto& cell=table.ptData.tableRow[4].tableEntry[7];
+    assert(cell.targetPosition==1500 && cell.readings>0);
+    const int before=cell.readings;
+    for(int i=0;i<=3600;++i) {
+      clockMs+=1000;
+      table.flywheel.update(clockMs,clockMs,200);
+    }
+    assert(std::abs(table.flywheel.discCelsius()-51.6135f)<0.005f);
+    collect(203);
+    assert(cell.targetPosition==1500 && cell.readings>before);
+    assert(rtConfig->watts.getValue()==203);
+  } else if(scenario=="thermal_lookup") {
+    for(int row=0;row<POWERTABLE_CAD_SIZE;++row) {
+      const int cadence=MINIMUM_TABLE_CAD+row*POWERTABLE_CAD_INCREMENT;
+      for(int col=0;col<=12;++col) seed(table,row,col,col*POWERTABLE_WATT_INCREMENT*80/cadence);
+    }
+    const int position=table.ptHelpers.lookup(210,80,table.ptData);
+    int reference=0;
+    for(int live:{229,203}) {
+      assert(table.lookup(live,80)==position);
+      assert(std::abs(table.lookupWatts(80,position,&reference)-live)<=1 && reference==210);
+      double rawSlope=0, liveSlope=0;
+      assert(table.ptHelpers.lookupErgSlope(210,80,rawSlope,table.ptData));
+      assert(table.lookupErgSlope(live,80,liveSlope));
+      assert(std::abs(liveSlope*live/210-rawSlope)<0.03);
+      assert(table.lookupWatts(0,position)==0 && table.lookup(-1,80)==RETURN_ERROR);
+      if(live==229) {
+        for(int i=0;i<=3600;++i) table.flywheel.update(i*1000u,i*1000u,200);
+      }
+    }
+    // The same stored row must be temperature-independent for bike-reported power.
+    table.flywheel.source=PowerSource::Bike;
+    assert(table.referenceWatts(210)==210 && table.lookup(210,80)==position);
+    assert(table.lookupWatts(80,position)==210);
+    double rawSlope=0, liveSlope=0;
+    assert(table.ptHelpers.lookupErgSlope(210,80,rawSlope,table.ptData));
+    assert(table.lookupErgSlope(210,80,liveSlope) && liveSlope==rawSlope);
+    table.flywheel.source=PowerSource::Table;
+    assert(std::abs(table.lookupWatts(80,position)-203)<=1);
+  } else if(scenario=="source_switch") {
+    for(int i=0;i<POWER_SAMPLES+1;++i) feed();
+    assert(buffer.getReadings()==POWER_SAMPLES-1);
+    // Serial feedback can change the source after ERG has snapshotted it.
+    clockMs+=1000;
+    rtConfig->watts.setValue(210,PowerSource::Bike);
+    table.processPowerValue(buffer,80,rtConfig->watts);
+    assert(!buffer.stable && !buffer.getReadings() && !commits);
+    table.flywheel.source=PowerSource::Bike;
+    for(int i=0;i<POWER_SAMPLES+2;++i) {
+      clockMs+=1000;
+      rtConfig->watts.setValue(210,PowerSource::Bike);
+      table.processPowerValue(buffer,80,rtConfig->watts);
+    }
+    auto& cell=table.ptData.tableRow[4].tableEntry[7];
+    assert(commits==1 && cell.targetPosition==1500 && cell.learnedFrom==PowerSource::Bike);
+    table.flywheel.source=PowerSource::Meter;
+    ++table.positionEpoch;
+    observe(table,210,80,1600);
+    assert(cell.targetPosition==1600 && cell.readings==2 && cell.learnedFrom==PowerSource::Meter);
+    observe(table,210,80,1630);
+    assert(cell.targetPosition==1610 && cell.readings==3);
+  } else if(scenario=="thermal_gap") {
+    FlywheelTemperature model;
+    const uint32_t start=UINT32_MAX-1000;
+    model.update(start,start,200);
+    for(unsigned t=100;t<=3000;t+=100) model.update(start+t,start,200);
+    assert(std::abs(model.discCelsius()-22.51954f)<0.001f);
+    const float hot=model.discCelsius();
+    model.update(start+4000,start,200);
+    assert(model.discCelsius()<hot);
+    model.update(start+86400000,start,200);
+    assert(std::abs(model.discCelsius()-22.2222f)<0.001f);
+  } else if(scenario=="room_temperature") {
+    assert(table.referenceWatts(210)<210);
+    assert(userConfig->setRoomTemperatureF(110));
+    assert(table.referenceWatts(210)==210);
+    for(unsigned t=0;t<=600000;t+=1000) table.flywheel.update(t,t,200);
+    const float warm=table.flywheel.discCelsius(userConfig->getRoomTemperatureF());
+    assert(table.referenceWatts(210)>210);
+    assert(userConfig->setRoomTemperatureF(65));
+    assert(std::abs(warm-table.flywheel.discCelsius(userConfig->getRoomTemperatureF())-25)<0.001f);
+  } else if(scenario.rfind("gate_",0)==0) {
     const bool pending=scenario.find("_pending_")!=std::string::npos;
     const bool rejected=scenario.find("_reject")!=std::string::npos;
     const bool extreme=scenario.find("_extreme")!=std::string::npos;
@@ -278,7 +372,8 @@ class TestPowerTableLearning(unittest.TestCase):
         self.run_scenarios(("duplicates", "fresh_equal", "wrap", "motion", "pending_motion", "cadence", "power_spike",
                              "gap", "stop", "blocked", "ftms", "epoch", "simulated", "poll_700ms", "small_moves", "cumulative_small_moves", "burst", "up", "down", "fraction",
                              "interior", "edge", "power_neighbor", "outlier", "grid", "grid_cadence", "bootstrap", "bootstrap_exact",
-                             "anchor_epoch", "import", "random_surface", "notify_neighbors") + self.GATE_SCENARIOS)
+                             "anchor_epoch", "import", "random_surface", "notify_neighbors",
+                             "thermal_learning", "thermal_lookup", "thermal_gap", "room_temperature", "source_switch") + self.GATE_SCENARIOS)
 
     def test_configured_position_gate_diagnostics(self):
         self.run_scenarios(self.GATE_SCENARIOS, position_span=137)

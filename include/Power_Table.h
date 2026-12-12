@@ -11,7 +11,10 @@
 #include "SmartSpin_parameters.h"
 #include "PowerTable_Helpers.h"
 #include "FtmsCalibration.h"
+#include "FlywheelTemperature.h"
 #define POWERTABLE_LOG_TAG "PTable"
+
+extern userParameters* userConfig;
 
 class PowerTable {
  public:
@@ -22,6 +25,7 @@ class PowerTable {
   PTData ptData;
   PTHelpers ptHelpers;
   FtmsCalibration::Map ftmsCalibration;
+  FlywheelTemperature flywheel;
   uint32_t positionEpoch     = 0;
   // Metadata can be read before homing; watts remain gated on a known origin.
   bool loadFtmsCalibration();
@@ -35,21 +39,35 @@ class PowerTable {
   // Catalogs a new entry into the power table.
   void newEntry(PowerBuffer& powerBuffer);
 
-  // returns target position for given cadence and watts. Returns RETURN_ERROR if not found.
-  int32_t lookup(int watts, int cad) { return this->ptHelpers.lookup(watts, cad, this->ptData); }
+  // Only a meter or table output converts between live watts and the 110 F reference.
+  int referenceWatts(int liveWatts) const {
+    if (liveWatts <= 0 || !flywheel.active()) return liveWatts;
+    const double reference = static_cast<double>(liveWatts) / livePowerFactor();
+    return reference >= INT32_MAX ? INT32_MAX : std::lround(reference);
+  }
+  // Returns target position for live watts. Returns RETURN_ERROR if not found.
+  int32_t lookup(int watts, int cad) { return ptHelpers.lookup(referenceWatts(watts), cad, ptData); }
   bool hasErgSeekSupport() { return this->ptHelpers.hasErgSeekSupport(this->ptData); }
 
   // Returns a local steps-per-watt slope only when two nearby cadence rows
   // provide consistent measured segments around the requested watts.
   bool lookupSlope(int watts, int cad, double& stepsPerWatt, PowerTableSlopeStatus::Value* status = nullptr) {
-    return this->ptHelpers.lookupSlope(watts, cad, stepsPerWatt, this->ptData, status);
+    if (!ptHelpers.lookupSlope(referenceWatts(watts), cad, stepsPerWatt, ptData, status)) return false;
+    stepsPerWatt /= livePowerFactor();
+    return true;
   }
   bool lookupErgSlope(int watts, int cad, double& stepsPerWatt, PowerTableSlopeStatus::Value* status = nullptr) {
-    return this->ptHelpers.lookupErgSlope(watts, cad, stepsPerWatt, this->ptData, status);
+    if (!ptHelpers.lookupErgSlope(referenceWatts(watts), cad, stepsPerWatt, ptData, status)) return false;
+    stepsPerWatt /= livePowerFactor();
+    return true;
   }
 
-  // returns watts for given cadence and target position. Returns RETURN_ERROR if not found.
-  int32_t lookupWatts(int cad, int32_t targetPosition) { return this->ptHelpers.lookupWatts(cad, targetPosition, this->ptData); }
+  // Returns live watts, or zero on an empty table or stopped cadence.
+  int32_t lookupWatts(int cad, int32_t targetPosition, int* reference = nullptr) {
+    const int watts = ptHelpers.lookupWatts(cad, targetPosition, ptData);
+    if (reference) *reference = watts;
+    return std::min<long>(MAX_ESTIMATED_POWER_WATTS, std::lround(watts * livePowerFactor()));
+  }
 
   // Automatically load/save; allowSave=false reads without repairing or replacing the file.
   bool _manageSaveState(bool canSkipReliabilityChecks = false, bool allowSave = true);
@@ -67,6 +85,7 @@ class PowerTable {
   void toLog();
 
  private:
+  float livePowerFactor() const { return flywheel.powerFactor(userConfig->getRoomTemperatureF()); }
   struct LearningAnchor {
     float watts = 0, position = 0;
     bool valid = false, published = false;

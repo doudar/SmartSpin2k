@@ -38,7 +38,7 @@ void TestActiveRideTable::test_compact_status_log_replay(void) {
   TEST_ASSERT_TRUE_MESSAGE(compactLog.is_open(), "compact status replay fixture could not be created");
   compactLog << "[1000][E](Main): W=150 C=90 H=120 G=3 R=20 P=1000->1000\n"
              << "[2000][E](Main): DEV PM=1 CAD=1 HRM=0\n"
-             << "[2001][E](Main): W=150 C=90 H=120 G=3 R=20 P=1000->1005\n"
+             << "[2001][E](Main): W=150 C=90 H=120 G=3 R=20 P=1000->1005 FT=72.0\n"
              << "[3001][E](Main): W=155 C=91 H=121 G=3 R=21 P=1000->1100\n"
              << "[4000][E](Main): DEV PM=0 CAD=1 HRM=0\n"
              << "[4001][E](Main): W=160 C=92 H=122 G=3 R=22 P=1010->1010\n"
