@@ -753,6 +753,11 @@ void SS2K::syncFtmsPosition() {
                         desired == current && targetPosition == current && userConfig->getHMin() == 0 && (positionMode || localGearingSelected()) &&
                         powerTable->ftmsCalibration.matches(FtmsCalibration::identity(userConfig->getConnectedPowerMeter(), userConfig->getStepperDir()),
                                                             userConfig->getHMax());
+  // Direction of the last motor travel before this pass, for the sync log (the map holds downward crossings).
+  static int32_t lastPosition = current;
+  static int lastDirection    = 0;
+  if (current != lastPosition) lastDirection = current > lastPosition ? 1 : -1;
+  lastPosition = current;
   const int delta = guard.correction(powerTable->ftmsCalibration, now, sample.timestamp, sample.value, current, eligible);
   static uint32_t lastSyncLog = 0;
   if (!delta && rtConfig->getHomed() && powerTable->ftmsCalibration.valid() && now - lastSyncLog >= FtmsCalibration::INTERVAL_MS) {
@@ -770,8 +775,18 @@ void SS2K::syncFtmsPosition() {
   ftmsSimulationOffset = static_cast<int32_t>(offset);
   if (positionMode) rtConfig->setTargetIncline(static_cast<int32_t>(corrected));
   ++powerTable->positionEpoch;
-  ergMode->resetTableConfidence();
-  SS2K_LOG(MAIN_LOG_TAG, "FTMS position sync: resistance=%d steps=%d->%d correction=%d (no motor move)", sample.value, current, currentPosition, delta);
+  lastPosition = currentPosition;  // The rebase is not motor travel.
+  // A deadband-edge correction of up to TABLE_TRUST_SYNC_LEVELS (TABLE_TRUST_SYNC_LEVELS_DOWN when negative: the table
+  // then reads high, and a climb would overshoot by it) keeps the power table trusted: a direct seek lands within about
+  // that far and PID finishes it. Dropping trust made the next effort climb in 30% steps with 2.5 s power waits: on
+  // Nov 29 a -269-step sync (1.2 levels) 4 s before a 378 W effort took it ~25 s to arrive. A rebase never keeps it.
+  const int64_t levelSteps = powerTable->ftmsCalibration.stepsPerLevel();
+  const bool keepTrust     = levelSteps > 0 && !guard.rebased() && delta <= FtmsCalibration::TABLE_TRUST_SYNC_LEVELS * levelSteps &&
+                             delta >= -FtmsCalibration::TABLE_TRUST_SYNC_LEVELS_DOWN * levelSteps;
+  if (!keepTrust) ergMode->resetTableConfidence();
+  SS2K_LOG(MAIN_LOG_TAG, "FTMS position sync: resistance=%d resistance2=%d lastMove=%s steps=%d->%d correction=%d (%s, no motor move, table %s)", sample.value,
+           guard.resistance2(), lastDirection > 0 ? "up" : (lastDirection < 0 ? "down" : "none"), current, currentPosition, delta,
+           guard.rebased() ? "rebased to map" : "to deadband edge", keepTrust ? "trust kept" : "untrusted");
 }
 
 void SS2K::_findFTMSHome(bool bothDirections) {

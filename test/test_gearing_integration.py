@@ -123,7 +123,10 @@ struct BLE_Fitness_Machine_Service {
   void spinDown(int value) { status = value; }
   int calculateResistanceFromPosition();
 } fitnessMachineService;
-struct Erg { void resetTableConfidence() {} void prepareMode() {} bool isTableSeeking() { return false; } } erg;
+struct Erg {
+  int confidenceResets = 0;
+  void resetTableConfidence() { ++confidenceResets; } void prepareMode() {} bool isTableSeeking() { return false; }
+} erg;
 Erg* ergMode = &erg;
 struct PowerTable {
   PTData ptData;
@@ -569,15 +572,44 @@ int main() {
     int commands = motor.commands;
     int32_t oldPosition = motor.pos;
     uint32_t epoch = table.positionEpoch;
+    int resets = erg.confidenceResets;
     for (int second = 0; second < 70; ++second) {
       clockMs += 1000;
       runtime.resistance.setValue(40, false);
       controller.syncFtmsPosition();
     }
-    assert(motor.commands == commands && motor.pos == oldPosition + 500);
+    // 500 steps off a 200-step-per-level map is beyond two 240-step deadbands: rebased whole, power table untrusted.
+    assert(motor.commands == commands && motor.pos == oldPosition + 500 && erg.confidenceResets == resets + 1);
     assert(controller.getTargetPosition() == motor.pos && table.positionEpoch == epoch + 1);
     controller.moveStepper();
     assert(motor.pos == oldPosition + 500);
+    if (!simulation) {
+      // A second riding state whose map estimate is 260 steps lower is just outside the deadband (the Nov 29
+      // flip-flop). It moves 20 steps to the deadband edge, keeps table trust, and leaves the first state inside its
+      // own deadband: alternating between them never synchronizes again.
+      commands = motor.commands;
+      resets = erg.confidenceResets;
+      const auto ride = [&](int32_t shift) {
+        for (auto& point : table.ftmsCalibration.position) point += shift;
+        for (int second = 0; second < 130; ++second) {
+          clockMs += 1000;
+          runtime.resistance.setValue(40, false);
+          controller.syncFtmsPosition();
+        }
+      };
+      for (int visit = 0; visit < 6; ++visit) {
+        ride(visit % 2 ? 260 : -260);
+        assert(motor.pos == oldPosition + 480 && table.positionEpoch == epoch + 2);
+      }
+      assert(motor.commands == commands && erg.confidenceResets == resets);
+      // Downward the table would read high: 160 steps (under one level) keeps trust, 230 does not.
+      ride(-420);  // 400 steps high: 160 to the deadband edge
+      assert(motor.pos == oldPosition + 320 && table.positionEpoch == epoch + 3 && erg.confidenceResets == resets);
+      ride(-230);  // 470 steps high: 230 to the deadband edge
+      assert(motor.pos == oldPosition + 90 && table.positionEpoch == epoch + 4 && erg.confidenceResets == resets + 1);
+      assert(motor.commands == commands && controller.getTargetPosition() == motor.pos);
+      for (auto& point : table.ftmsCalibration.position) point += 650;
+    }
     // A pending target change blocks synchronization even before motor motion.
     runtime.setTargetIncline(runtime.getTargetIncline() + 50);
     oldPosition = motor.pos;
@@ -629,6 +661,7 @@ int main() {
     controller.syncFtmsPosition();
   }
   int commandsBeforeReseat = motor.commands;
+  int resetsBeforeReseat = erg.confidenceResets;
   for (int second = 0; second < 45; ++second) {
     clockMs += 1000;
     runtime.resistance.setValue(32, false);
@@ -636,6 +669,7 @@ int main() {
   }
   assert(std::abs(motor.pos - 7440) <= 1 && controller.getTargetPosition() == motor.pos);
   assert(motor.commands == commandsBeforeReseat);
+  assert(erg.confidenceResets == resetsBeforeReseat + 1);  // A reseated knob rebases whole and discards table trust.
   assertGear(6);
   controller.moveStepper();
   assert(std::abs(motor.pos - 7440) <= 1); // Half-level map positions truncate to whole steps.
