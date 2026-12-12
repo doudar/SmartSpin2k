@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include "settings.h"
+#include "SmartSpin_parameters.h"
 
 // Grupetto's provisional disc/hub model. Both nodes start at room temperature.
 // Only the disc temperature enters the power correction.
@@ -19,8 +19,12 @@ class FlywheelTemperature {
   static constexpr uint32_t HOLD_MS = 3000;
   static constexpr float REFERENCE_C = (110.0f - 32.0f) / 1.8f;
 
+  PowerSource source = PowerSource::None;
+  bool active() const { return source == PowerSource::Meter || source == PowerSource::Table; }
+
   float discCelsius(int roomF = DEFAULT_ROOM_TEMPERATURE_F) const { return (roomF - 32) / 1.8f + fastRise + slowRise; }
   float powerFactor(int roomF = DEFAULT_ROOM_TEMPERATURE_F) const {
+    if (!active()) return 1.0f;
     const float factor = 1.0f / (1.0f + 0.004f * (discCelsius(roomF) - REFERENCE_C));
     return std::max(0.85f, std::min(1.10f, factor));
   }

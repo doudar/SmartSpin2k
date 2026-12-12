@@ -82,6 +82,7 @@ class TableEntry {
  public:
   int16_t targetPosition;
   int8_t readings;
+  PowerSource learnedFrom = PowerSource::None;  // Runtime only. Imported/saved rows have no source tag.
   // Runtime-only fitted estimate. The file and BLE formats still contain only
   // targetPosition/readings. Keep fractions through averaging and projection.
   float learningPosition    = 0;
@@ -121,5 +122,5 @@ class PTHelpers {
   int getTotalReadings(const PTData& ptData);
   ptIndex calculateIndex(int watts, int cad);
   bool cadenceIsWithinTable(int cad);
-  uint16_t enterData(PTData& ptData, ptIndex index, float pos);
+  uint16_t enterData(PTData& ptData, ptIndex index, float pos, PowerSource source = PowerSource::None);
 };

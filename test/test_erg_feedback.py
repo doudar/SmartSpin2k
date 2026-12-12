@@ -99,6 +99,17 @@ void writeRow(int row, int position) {
 }
 /* PRODUCTION_ERG */
 
+void checkStatus(bool temperature) {
+  const auto before=logs.size();
+  const char* MAIN_LOG_TAG="Main";
+  /* PRODUCTION_STATUS */
+  const auto& line=logs.back();
+  assert(logs.size()==before+1);
+  const std::string prefix="W=200 C=0 H=0 G=0 R=0 P=10083->10083";
+  if(temperature) assert(line==prefix+" FT=72.0");
+  else assert(line==prefix);
+}
+
 ErgMode controller;
 bool logged(const std::string& needle) {
   for(const auto& text:logs) if(text.find(needle)!=std::string::npos) return true;
@@ -141,6 +152,54 @@ void trainTrustedLow(int sensitivity, int watts=100) {
 
 int main(int argc,char** argv) {
   assert(argc==2); std::string scenario=argv[1];
+  if(scenario=="source_heat") {
+    auto publish=[&](PowerSource source) {
+      clockMs+=500;
+      rtConfig->rawBrakePower.setValue(200,source);
+      rtConfig->watts.setValue(200,source);
+      controller.runERG();
+    };
+    const float ambient=table.flywheel.discCelsius();
+    for(int i=0;i<60;++i) publish(PowerSource::Bike);
+    assert(!table.flywheel.active() && table.flywheel.discCelsius()==ambient);
+    checkStatus(false);
+    const auto epoch=table.positionEpoch;
+    publish(PowerSource::Meter);
+    checkStatus(true);
+    for(int i=1;i<60;++i) publish(PowerSource::Meter);
+    assert(table.flywheel.active() && table.flywheel.discCelsius()>ambient+1);
+    assert(table.positionEpoch==epoch+1);
+    publish(PowerSource::Bike);
+    assert(!table.flywheel.active() && table.positionEpoch==epoch+2);
+    checkStatus(false);
+    publish(PowerSource::Meter);
+    clockMs+=FlywheelTemperature::HOLD_MS;
+    controller.runERG();
+    assert(!table.flywheel.active());
+    publish(PowerSource::Meter);
+    assert(table.flywheel.active());
+    spinBLEClient.connectedPM=false;
+    controller.runERG();
+    assert(!table.flywheel.active());
+    spinBLEClient.connectedPM=true;
+    publish(PowerSource::Meter);
+    rtConfig->watts.setSimulate(true);
+    controller.runERG();
+    assert(!table.flywheel.active());
+    rtConfig->watts.setSimulate(false);
+    controller.runERG();
+    assert(!table.flywheel.active());
+    motor.tablePower=true;
+    publish(PowerSource::Bike);
+    assert(table.flywheel.source==PowerSource::Table);
+    clockMs+=1000;
+    controller.runERG();
+    assert(rtConfig->watts.getValueSample().source==PowerSource::Table);
+    motor.tablePower=false;
+    controller.runERG();
+    assert(!table.flywheel.active());
+    return 0;
+  }
   if(scenario=="table_heat") {
     motor.tablePower=true;
     // Table output is 170 W, the reference estimate is 155 W, and an
@@ -148,7 +207,8 @@ int main(int argc,char** argv) {
     for(unsigned t=500;t<=1200000;t+=500) {
       clockMs=t;
       rtConfig->cad.setValue(80);
-      if(t<=600000)rtConfig->rawBrakePower.setValue(300);
+      if(t<=600000)rtConfig->rawBrakePower.setValue(300,PowerSource::Meter);
+      else rtConfig->rawBrakePower.setValue(500,PowerSource::Bike); // Bike estimates cannot replace the table heat proxy.
       controller.runERG();
       if(t==600000)assert(std::abs(table.flywheel.discCelsius()-51.4f)<0.1f);
     }
@@ -1905,6 +1965,7 @@ int main(int argc,char** argv) {
 class TestErgFeedback(unittest.TestCase):
     def test_table_power_heat_sources(self):
         subprocess.run([str(self.exe), "table_heat"], check=True)
+        subprocess.run([str(self.exe), "source_heat"], check=True)
 
     @classmethod
     def setUpClass(cls):
@@ -1921,7 +1982,11 @@ class TestErgFeedback(unittest.TestCase):
         custom = (ROOT / "src/BLE_Custom_Characteristic.cpp").read_text(encoding="utf-8")
         custom = custom.split("case BLE_powerTableData:  // 0x27", 1)[1].split("case BLE_simulatedTargetWatts:", 1)[0]
         custom = custom[custom.index("if (rxValue[0] == cc_write)"):custom.rindex("break;")]
-        cpp.write_text(HARNESS.replace("/* PRODUCTION_ERG */", source).replace("/* PRODUCTION_UPLOAD */", custom), encoding="utf-8")
+        main = (ROOT / "src/Main.cpp").read_text(encoding="utf-8")
+        start = main.index("const bool showTemperature")
+        status = main[start:main.index("if (stepper && ss2k->stepperIsRunning)", start)]
+        cpp.write_text(HARNESS.replace("/* PRODUCTION_ERG */", source).replace("/* PRODUCTION_UPLOAD */", custom)
+                       .replace("/* PRODUCTION_STATUS */", status), encoding="utf-8")
         cls.exe = folder / "erg.exe"
         endian = folder / "endian.o"
         subprocess.run([compiler, "-x", "c", "-I" + str(ROOT / "lib/ArduinoCompat/include"), "-c",

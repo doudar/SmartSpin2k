@@ -77,11 +77,30 @@ void ErgMode::runERG() {
   static PowerBuffer powerBuffer;
   static int loopCounter = 0;
   static uint32_t lastHeatUpdate = 0;
-  const bool tablePowerMode = ss2k->usePowerTableForPower();
-  if (!tablePowerMode && static_cast<uint32_t>(millis() - lastHeatUpdate) >= 500) {
+  const auto powerSample = rtConfig->watts.getValueSample();
+  const uint32_t now = millis();
+  const bool tablePowerMode = ss2k->usePowerTableForPower() && !powerSample.simulate;
+  auto& flywheel = powerTable->flywheel;
+  // Pairing alone says nothing about which device supplied these watts.
+  PowerSource source = powerSample.simulate ? PowerSource::None : powerSample.source;
+  if (tablePowerMode) {
+    source = PowerSource::Table;
+  } else if (source == PowerSource::Table || (source == PowerSource::Meter &&
+             (!spinBLEClient.connectedPM || now - powerSample.timestamp >= FlywheelTemperature::HOLD_MS))) {
+    source = PowerSource::None;
+  }
+  const bool sourceChanged = source != flywheel.source;
+  if (sourceChanged) {
+    // Discard partial sample windows, interpolation anchors and seek confidence.
+    // Keep committed rows and the homing calibration intact.
+    ++powerTable->positionEpoch;
+    resetTableConfidence();
+    flywheel.source = source;
+  }
+  if (source == PowerSource::Meter && (sourceChanged || now - lastHeatUpdate >= 500)) {
     const auto raw = rtConfig->rawBrakePower.getValueSample();
     lastHeatUpdate = millis();
-    powerTable->flywheel.update(lastHeatUpdate, raw.timestamp, raw.value);
+    flywheel.update(lastHeatUpdate, raw.timestamp, raw.source == PowerSource::Meter ? raw.value : 0);
   }
 
   _observeOffsetSettlement();
@@ -175,7 +194,6 @@ void ErgMode::runERG() {
   // computeErg() deduplicates sensor samples and target values, so this event
   // gate consumes each observation at most once. computeErg() also limits
   // correction frequency, independently of table housekeeping.
-  const auto powerSample    = rtConfig->watts.getValueSample();
   const bool newPowerSample = prevWatts.getValueSample().timestamp != powerSample.timestamp;
   // Spin-up after a real stop: do not add resistance while the rider's cadence is still rising. Easing off is
   // still allowed. Riding without a stop of ERG_SPINUP_STOP_MS never arms this.
@@ -196,6 +214,7 @@ void ErgMode::runERG() {
   if (tablePowerMode) {
     // only do this twice as often as ERG_MODE_DELAY
     static float previousPower             = 0;
+    if (sourceChanged) previousPower = 0;
     static unsigned long int pTab4pwrTimer = millis();
     int _smoothPWR                         = 0;
     if (millis() - pTab4pwrTimer > ERG_MODE_DELAY / 2) {
@@ -224,15 +243,15 @@ void ErgMode::runERG() {
           saveStateTimer = millis();
         }
       }
-      // With cadence alone, use the uncorrected 110 F estimate as a heat proxy.
+      // Without a fresh standalone meter, use uncorrected table watts as a heat proxy.
       // A held cadence cannot keep heating after its last real packet expires.
       const auto raw = rtConfig->rawBrakePower.getValueSample();
-      const uint32_t now = millis();
-      if (now - raw.timestamp < FlywheelTemperature::HOLD_MS)
-        powerTable->flywheel.update(now, raw.timestamp, raw.value);
+      const uint32_t heatTime = millis();
+      if (raw.source == PowerSource::Meter && heatTime - raw.timestamp < FlywheelTemperature::HOLD_MS)
+        flywheel.update(heatTime, raw.timestamp, raw.value);
       else
-        powerTable->flywheel.update(now, cadence.timestamp, cadence.simulate ? 0 : referencePower);
-      rtConfig->watts.setValue(_smoothPWR);
+        flywheel.update(heatTime, cadence.timestamp, cadence.simulate ? 0 : referencePower);
+      rtConfig->watts.setValue(_smoothPWR, PowerSource::Table);
       previousPower = (rtConfig->watts.getValue() + previousPower) / 2;
     }
   }

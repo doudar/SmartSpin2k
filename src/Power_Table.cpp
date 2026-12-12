@@ -61,6 +61,11 @@ void PowerTable::processPowerValue(PowerBuffer& buffer, int cadence, const Measu
     resetCollection("coordinate epoch changed");
     buffer.positionEpoch = positionEpoch;
   }
+  // Recheck the source with the sample. Serial input can change it during an ERG pass.
+  if (sample.source != flywheel.source || sample.source == PowerSource::Table) {
+    resetCollection("power source changed");
+    return;
+  }
   const int tableWatts = referenceWatts(sample.value);
   if (!learningAllowed || sample.simulate || !ptHelpers.cadenceIsWithinTable(cadence) || sample.value <= 10 ||
       tableWatts >= POWERTABLE_WATT_SIZE * POWERTABLE_WATT_INCREMENT || static_cast<uint32_t>(now - sample.timestamp) > POWER_SAMPLE_MAX_AGE_MS) {
@@ -246,7 +251,7 @@ void PowerTable::newEntry(PowerBuffer& powerBuffer) {
   const auto insert    = [&](ptIndex cellIndex, float position) {
     SS2K_LOG(POWERTABLE_LOG_TAG, "Averaged Entry: watts=%f, cad=%f, targetPosition=%f, (%d)(%d)", static_cast<double>(cellIndex.wattIndex * POWERTABLE_WATT_INCREMENT),
              static_cast<double>(gridCadence), static_cast<double>(position), cellIndex.cadIndex, cellIndex.wattIndex);
-    changedRows |= ptHelpers.enterData(ptData, cellIndex, position);
+    changedRows |= ptHelpers.enterData(ptData, cellIndex, position, flywheel.source);
   };
   float normalizedPosition = targetPosition;
   const int32_t lower      = ptHelpers.lookup(gridWatts - POWERTABLE_WATT_INCREMENT / 2, gridCadence, ptData);

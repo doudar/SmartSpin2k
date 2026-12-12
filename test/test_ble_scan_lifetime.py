@@ -62,10 +62,11 @@ struct NimBLEAdvertisedDevice {
   std::vector<uint8_t> payload;
   NimBLEAddress getAddress() const { return address; }
 };
-struct NimBLERemoteService { BLEUUID getUUID() const { return CSCSERVICE_UUID; } };
+struct NimBLERemoteService { BLEUUID uuid; BLEUUID getUUID() const { return uuid; } };
 struct NimBLEClient {
-  std::vector<NimBLERemoteService*> getServices(bool) { return {}; }
-};
+  std::vector<NimBLERemoteService*> services;
+  std::vector<NimBLERemoteService*> getServices(bool) { return services; }
+} client;
 struct NimBLEScan {
   bool scanning = false, succeed = true;
   int starts = 0;
@@ -73,7 +74,7 @@ struct NimBLEScan {
   bool start(int, bool, bool) { ++starts; return succeed; }
 } scanner;
 struct NimBLEDevice {
-  static NimBLEClient* getClientByPeerAddress(NimBLEAddress) { return nullptr; }
+  static NimBLEClient* getClientByPeerAddress(NimBLEAddress) { return &client; }
   static NimBLEScan* getScan() { return &scanner; }
 };
 struct UserConfig {
@@ -127,6 +128,25 @@ int main() {
   slot.set(attempt.get());
   slot.set(slot.getAdvertisement().get());
   assert(slot.uniqueName == "CAD-BLE0418789 B1");
+
+  NimBLERemoteService cps{CYCLINGPOWERSERVICE_UUID}, ftms{FITNESSMACHINESERVICE_UUID}, csc{CSCSERVICE_UUID}, echelon{ECHELON_DEVICE_UUID};
+  client.services = {&cps, &csc};
+  slot.set(attempt.get(), 1);
+  assert(slot.standalonePowerMeter);
+  slot.reset(false);
+  assert(!slot.standalonePowerMeter);
+  for (auto services : std::vector<std::vector<NimBLERemoteService*>>{{&cps,&ftms},{&ftms,&cps},{&ftms},{&cps,&echelon},{&csc}}) {
+    client.services = services;
+    slot.set(attempt.get(), 1);
+    assert(!slot.standalonePowerMeter);
+  }
+  client.services = {&cps};
+  auto ic4 = *attempt;
+  ic4.name = "IC Bike 01";
+  slot.set(&ic4, 1);
+  assert(!slot.standalonePowerMeter);
+  slot.set(attempt.get(), 1);
+  assert(slot.standalonePowerMeter);
 
   // Readers hold an immutable snapshot while callbacks replace/clear the slot.
   std::thread callback([&] {

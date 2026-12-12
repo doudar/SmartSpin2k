@@ -287,7 +287,7 @@ bool enforceMonotonicEntries(TableEntry* const entries[], int entryCount, bool i
 // Online weighted monotonic fitting. The previous fitted surface is the prior,
 // so repeated evidence moves an entire conflicting block instead of being
 // vetoed or forever averaged against an immutable neighboring raw observation.
-uint16_t PTHelpers::enterData(PTData& ptData, ptIndex index, float pos) {
+uint16_t PTHelpers::enterData(PTData& ptData, ptIndex index, float pos, PowerSource source) {
   if (index.cadIndex < 0 || index.cadIndex >= POWERTABLE_CAD_SIZE || index.wattIndex < 0 || index.wattIndex >= POWERTABLE_WATT_SIZE || !std::isfinite(pos) || pos <= INT16_MIN ||
       pos > INT16_MAX)
     return 0;
@@ -300,7 +300,11 @@ uint16_t PTHelpers::enterData(PTData& ptData, ptIndex index, float pos) {
     }
   }
   TableEntry& entry = ptData.tableRow[index.cadIndex].tableEntry[index.wattIndex];
-  if (entry.readings == 0) {
+  // Keep a row usable across a source change, but never average a new observation
+  // with history learned under the other temperature policy.
+  const bool differentSource = entry.learnedFrom != PowerSource::None && entry.learnedFrom != source;
+  entry.learnedFrom = source;
+  if (entry.readings == 0 || differentSource) {
     entry.learningPosition = pos;
     entry.targetPosition   = static_cast<int16_t>(std::round(pos));
     entry.readings         = 2;

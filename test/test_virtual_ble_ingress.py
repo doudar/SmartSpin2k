@@ -51,6 +51,8 @@ int main(){
  assert(rtConfig->watts.valueTimestamp()==0); // callback only queues
  pollVirtualBle();
  assert(rtConfig->watts.value()==200);
+ // The default profile exposes FTMS as well as CPS. Even its CPS watts are bike estimates.
+ assert(rtConfig->watts.getValueSample().source==PowerSource::Bike);
  assert(injectVirtualBle("2a5b",{2,1,0,0,4})); pollVirtualBle();
  clockMs+=1000;
  assert(injectVirtualBle("2a5b",{2,2,0,0,8})); pollVirtualBle();
@@ -80,6 +82,8 @@ int main(){
  assert(!virtualBleNotify(0x2ad2,{0x44,0,0,0,180,0,210,0}));
  assert(virtualBleNotify(0x2a63,{0,0,201,0}));pollVirtualBle();
  assert(rtConfig->watts.getValue()==201);
+ assert(rtConfig->watts.getValueSample().source==PowerSource::Meter);
+ assert(rtConfig->rawBrakePower.getValueSample().source==PowerSource::Meter);
 }
 '''
             # Public measurement accessors are checked against the selected source.

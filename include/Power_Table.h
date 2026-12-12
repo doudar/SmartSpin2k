@@ -39,9 +39,9 @@ class PowerTable {
   // Catalogs a new entry into the power table.
   void newEntry(PowerBuffer& powerBuffer);
 
-  // The stored watt axis always represents a 110 F flywheel.
+  // Only a meter or table output converts between live watts and the 110 F reference.
   int referenceWatts(int liveWatts) const {
-    if (liveWatts <= 0) return liveWatts;
+    if (liveWatts <= 0 || !flywheel.active()) return liveWatts;
     const double reference = static_cast<double>(liveWatts) / livePowerFactor();
     return reference >= INT32_MAX ? INT32_MAX : std::lround(reference);
   }

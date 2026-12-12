@@ -84,7 +84,7 @@ struct SpinBLEAdvertisedDevice {
   QueueHandle_t dataBufferQueue=nullptr; std::shared_ptr<const NimBLEAdvertisedDevice> advertisedDevice;
   NimBLEAddress peerAddress; std::string uniqueName; int connectedClientID=BLE_HS_CONN_HANDLE_NONE;
   BLEUUID serviceUUID{uint16_t(0)},charUUID{uint16_t(0)}; Measurement batt;
-  bool isHRM=false,isPM=false,isCSC=false,isCT=false,isRemote=false,isGrupetto=false,doConnect=false,isPostConnected=false;
+  bool isHRM=false,isPM=false,isCSC=false,isCT=false,standalonePowerMeter=false,isRemote=false,isGrupetto=false,doConnect=false,isPostConnected=false;
   unsigned long lastDataUpdateTime=0;
   ~SpinBLEAdvertisedDevice(){delete dataBufferQueue;}
   auto getAdvertisement()const{return advertisedDevice;}
