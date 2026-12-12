@@ -47,7 +47,7 @@ void BLE_Cycling_Speed_Cadence::update() {
   // Notify the cycling power measurement characteristic
   // Need to set the value before notifying so that read works correctly.
   cscMeasurement->setValue(byteArray.data(), byteArrayLength);
-  cscMeasurement->notify();
+  spinBLEServer.notifyAll(cscMeasurement);
 
   const int kLogBufCapacity = 150;
   char logBuf[kLogBufCapacity];
