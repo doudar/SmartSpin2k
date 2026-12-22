@@ -12,7 +12,7 @@
 #include <cstdint>
 #include "SmartSpin_parameters.h"
 
-// Grupetto's provisional disc/hub model. Both nodes start at room temperature.
+// Grupetto's provisional disc/hub model. Both nodes start at room temperature on a cold boot.
 // Only the disc temperature enters the power correction.
 class FlywheelTemperature {
  public:
@@ -27,6 +27,36 @@ class FlywheelTemperature {
     if (!active()) return 1.0f;
     const float factor = 1.0f / (1.0f + 0.004f * (discCelsius(roomF) - REFERENCE_C));
     return std::max(0.85f, std::min(1.10f, factor));
+  }
+
+  // Both decay modes are needed to predict cooling, even at the same disc temperature.
+  struct Checkpoint {
+    uint64_t rtcUs;
+    float fastRise, slowRise;
+  };
+
+  Checkpoint checkpoint(uint32_t now, uint64_t rtcUs) const {
+    // Advance a copy so saving between power reports cannot consume a sample.
+    auto current = *this;
+    current.advance(now - lastUpdate);
+    return {rtcUs, current.fastRise, current.slowRise};
+  }
+
+  bool restore(const Checkpoint& saved, uint32_t now, uint64_t rtcUs) {
+    // After four hours at rest even the slow mode contributes less than 0.001 C.
+    constexpr uint64_t maxAgeUs = 4ULL * 60 * 60 * 1000000;
+    if (!saved.rtcUs || rtcUs < saved.rtcUs || rtcUs - saved.rtcUs >= maxAgeUs) return false;
+    // Rounded-up steady-state limits for the maximum accepted 3000 W input.
+    if (!(saved.fastRise >= 0 && saved.fastRise <= 180 && saved.slowRise >= 0 && saved.slowRise <= 280)) return false;
+
+    // Only retained heat crosses the reboot. The next live sample establishes
+    // the new power source and starts heating on this boot's millis() clock.
+    *this      = FlywheelTemperature{};
+    lastUpdate = now;
+    fastRise   = saved.fastRise;
+    slowRise   = saved.slowRise;
+    step(static_cast<uint32_t>((rtcUs - saved.rtcUs) / 1000), 0);
+    return true;
   }
 
   // Use the previous observation up to the new sample time, then the new one.

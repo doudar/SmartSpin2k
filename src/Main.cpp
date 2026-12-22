@@ -10,6 +10,9 @@
 #include "SS2KLog.h"
 #include <Arduino.h>
 #include "driver/gpio.h"
+#include <esp_rom_crc.h>
+#include <esp_rtc_time.h>
+#include <esp_system.h>
 #include <cctype>
 #include <cstdlib>
 #include <LittleFS.h>
@@ -47,7 +50,40 @@ RuntimeParameters* rtConfig = new RuntimeParameters;
 
 #ifndef UNIT_TEST
 namespace {
-RTC_NOINIT_ATTR bool inhibitLedOnBoot = false;
+// Keep the original LED flag at byte zero across OTA. No constructors or
+// initializers here: RTC RAM and its clock survive powered software resets.
+constexpr uint16_t FLYWHEEL_FORMAT = 0xF701;  // Version 1
+struct RetainedState {
+  uint8_t inhibitLedOnBoot;
+  volatile uint16_t flywheelFormat;
+  uint32_t crc;
+  FlywheelTemperature::Checkpoint heat;
+};
+static_assert(sizeof(RetainedState) == 24);
+RTC_NOINIT_ATTR RetainedState retained;
+
+uint32_t flywheelCrc() {
+  const auto& heat = retained.heat;
+  return esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(&heat), sizeof(heat));
+}
+
+void saveFlywheelHeat() {
+  retained.flywheelFormat = 0;
+  retained.heat           = powerTable->flywheel.checkpoint(millis(), esp_rtc_get_time_us());
+  retained.crc            = flywheelCrc();
+  retained.flywheelFormat = FLYWHEEL_FORMAT;
+}
+
+void restoreFlywheelHeat() {
+  const auto reason  = esp_reset_reason();
+  const bool powered = reason != ESP_RST_POWERON && reason != ESP_RST_BROWNOUT && reason != ESP_RST_PWR_GLITCH && reason != ESP_RST_UNKNOWN;
+  if (!powered || ss2k->resetDefaultsFlag || retained.flywheelFormat != FLYWHEEL_FORMAT || retained.crc != flywheelCrc() ||
+      !powerTable->flywheel.restore(retained.heat, millis(), esp_rtc_get_time_us())) {
+    retained.flywheelFormat = 0;
+    return;
+  }
+  SS2K_LOG(MAIN_LOG_TAG, "Restored flywheel estimate after cooling: %.1f F", powerTable->flywheel.discCelsius(userConfig->getRoomTemperatureF()) * 1.8f + 32);
+}
 
 #ifdef SERIAL_CUSTOM_CHARACTERISTIC
 constexpr size_t SERIAL_CUSTOM_CHARACTERISTIC_MAX_REQUEST = 128;
@@ -129,14 +165,14 @@ void processSerialCustomCharacteristic() {
   // flag means the previous reboot was intentional, so consume it and keep the
   // LED quiet until activity turns it back on.
 bool shouldStartWithLedEnabled() {
-  bool inhibitLed = inhibitLedOnBoot;
-  inhibitLedOnBoot = false;
+  const bool inhibitLed = retained.inhibitLedOnBoot == 1;
+  retained.inhibitLedOnBoot = false;
   return !inhibitLed;
 }
 
 // Set a flag in RTC memory to keep the LED off on the next boot.
 void keepLedOffAfterReboot() {
-  inhibitLedOnBoot = true;
+  retained.inhibitLedOnBoot = true;
 }
 }  // namespace
 #endif
@@ -231,6 +267,7 @@ void SS2K::finishSetup() {
 
   // Load Config
   userConfig->loadFromLittleFS();
+  restoreFlywheelHeat();
   ss2k->resetStartingGear();
   userConfig->printFile();  // Print userConfig->contents to serial
   userConfig->saveToLittleFS();
@@ -383,6 +420,7 @@ void SS2K::maintenanceLoop(void*) {
 
     // Handle a flag set to reset SmartSpin2k to defaults
     if (ss2k->resetDefaultsFlag) {
+      retained.flywheelFormat = 0;
       static uint32_t lastAttempt = millis() - 1000;
       if (uint32_t(millis() - lastAttempt) >= 1000) {
         lastAttempt = millis();
@@ -447,6 +485,9 @@ void SS2K::maintenanceLoop(void*) {
     }
 
     if ((millis() - riderStatusLogTimer) >= RIDER_STATUS_LOG_INTERVAL_MS) {
+      // A crash may skip shutdown entirely. During OTA or inactivity the
+      // previous checkpoint already accounts for cooling from the last ride.
+      if (powerTable->flywheel.active() && !ss2k->isUpdating && !ss2k->resetDefaultsFlag && !ss2k->rebootFlag) saveFlywheelHeat();
       // FT is the estimated flywheel temperature in degrees Fahrenheit.
       const bool showTemperature = powerTable->flywheel.active();
       SS2K_LOG(MAIN_LOG_TAG, showTemperature ? "W=%d C=%d H=%d G=%d R=%d P=%d->%d FT=%.1f" : "W=%d C=%d H=%d G=%d R=%d P=%d->%d",

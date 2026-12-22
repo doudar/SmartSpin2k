@@ -50,6 +50,26 @@ struct Motor {
   int getTargetPosition() { return target; }
 } motor;
 Motor* ss2k = &motor;
+namespace rtc {
+#define RTC_NOINIT_ATTR
+constexpr char MAIN_LOG_TAG[]="Main";
+enum Reset { ESP_RST_POWERON, ESP_RST_BROWNOUT, ESP_RST_PWR_GLITCH, ESP_RST_UNKNOWN, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_TASK_WDT } reason;
+Reset esp_reset_reason() { return reason; }
+uint64_t timeUs;
+uint64_t esp_rtc_get_time_us() { return timeUs; }
+uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t* bytes, uint32_t length) {
+  crc=~crc;
+  while(length--) {
+    crc^=*bytes++;
+    for(int bit=0;bit<8;++bit) crc=(crc>>1)^((crc&1)?0xedb88320u:0);
+  }
+  return ~crc;
+}
+struct { bool resetDefaultsFlag=false; } device;
+auto* ss2k=&device;
+PowerTable* powerTable;
+/* RTC_PRODUCTION */
+}
 uint16_t notified = 0;
 struct BLE_ss2kCustomCharacteristic { static void notify(int, int row) { notified |= 1u << row; } };
 int commits = 0;
@@ -175,6 +195,75 @@ int main(int argc, char** argv) {
     assert(model.discCelsius()<hot);
     model.update(start+86400000,start,200);
     assert(std::abs(model.discCelsius()-22.2222f)<0.001f);
+  } else if(scenario=="thermal_reboot") {
+    rtc::powerTable=&table;
+    auto& model=table.flywheel;
+    model.source=PowerSource::Meter;
+    for(clockMs=0;clockMs<=600000;clockMs+=1000) model.update(clockMs,clockMs,250);
+    // Save between reports. The live model must remain untouched and the
+    // retained copy must include the final second of power.
+    const float warm=model.discCelsius();
+    rtc::timeUs=9876543210123ULL;
+    rtc::retained.inhibitLedOnBoot=1;
+    rtc::saveFlywheelHeat();
+    assert(rtc::retained.inhibitLedOnBoot==1);
+    const auto saved=rtc::retained;
+    rtc::retained.inhibitLedOnBoot=0;
+    assert(model.discCelsius()==warm);
+    auto continuous=model;
+    continuous.update(clockMs,clockMs,0);
+    const uint32_t stoppedAt=clockMs;
+    for(auto reset:{rtc::ESP_RST_SW,rtc::ESP_RST_PANIC,rtc::ESP_RST_TASK_WDT}) {
+      rtc::reason=reset;
+      for(uint32_t rest:{0u,5000u,300000u,1800000u}) {
+        model={};
+        clockMs=350;
+        rtc::timeUs=saved.heat.rtcUs+rest*1000ULL;
+        rtc::restoreFlywheelHeat();
+        assert(rtc::retained.inhibitLedOnBoot==0);
+        auto expected=continuous;
+        expected.update(stoppedAt+rest,stoppedAt,0);
+        assert(!model.active() && std::abs(model.discCelsius()-expected.discCelsius())<0.001f);
+        // Rebase millis(), discard the old power hold, and keep both modes
+        // across a second reboot followed by a new ride.
+        model.update(clockMs+2000,clockMs+2000,0);
+        clockMs+=2000;
+        rtc::timeUs+=2000000;
+        rtc::saveFlywheelHeat();
+        model={};
+        clockMs=42;
+        rtc::timeUs+=60000000;
+        rtc::restoreFlywheelHeat();
+        expected.update(stoppedAt+rest+62000,stoppedAt,0);
+        assert(std::abs(model.discCelsius()-expected.discCelsius())<0.001f);
+        model.update(clockMs,clockMs,200);
+        model.update(clockMs+1000,clockMs+1000,200);
+        expected.update(stoppedAt+rest+62000,stoppedAt+rest+62000,200);
+        expected.update(stoppedAt+rest+63000,stoppedAt+rest+63000,200);
+        assert(std::abs(model.discCelsius()-expected.discCelsius())<0.001f);
+        rtc::retained=saved;
+        rtc::retained.inhibitLedOnBoot=0;
+      }
+    }
+    auto reject=[&]() {
+      model={};
+      rtc::restoreFlywheelHeat();
+      assert(!rtc::retained.flywheelFormat && model.discCelsius()==FlywheelTemperature{}.discCelsius());
+      rtc::retained=saved;
+    };
+    rtc::timeUs=saved.heat.rtcUs+1000000;
+    for(auto reset:{rtc::ESP_RST_POWERON,rtc::ESP_RST_BROWNOUT,rtc::ESP_RST_PWR_GLITCH,rtc::ESP_RST_UNKNOWN}) {
+      rtc::reason=reset;
+      reject();
+    }
+    rtc::reason=rtc::ESP_RST_SW;
+    rtc::device.resetDefaultsFlag=true; reject(); rtc::device.resetDefaultsFlag=false;
+    rtc::retained.flywheelFormat^=1; reject();
+    rtc::retained.heat.fastRise+=1; reject();
+    rtc::retained.heat.slowRise=NAN;
+    rtc::retained.crc=rtc::flywheelCrc(); reject();
+    rtc::timeUs=saved.heat.rtcUs-1; reject();
+    rtc::timeUs=saved.heat.rtcUs+14400000000ULL; reject();
   } else if(scenario=="room_temperature") {
     assert(table.referenceWatts(210)<210);
     assert(userConfig->setRoomTemperatureF(110));
@@ -337,6 +426,8 @@ class TestPowerTableLearning(unittest.TestCase):
 
     def run_scenarios(self, scenarios, position_span=None):
         source = (ROOT / "src/Power_Table.cpp").read_text(encoding="utf-8")
+        main = (ROOT / "src/Main.cpp").read_text(encoding="utf-8")
+        rtc = main[main.index("constexpr uint16_t FLYWHEEL_FORMAT"):main.index("#ifdef SERIAL_CUSTOM_CHARACTERISTIC")]
         production = "\n".join(function(source, signature) for signature in (
             "void PowerBuffer::set(", "void PowerBuffer::clearSamples(", "void PowerBuffer::reset(",
             "int PowerBuffer::getReadings(", "void PowerTable::processPowerValue(", "void PowerTable::newEntry("))
@@ -359,7 +450,7 @@ class TestPowerTableLearning(unittest.TestCase):
                 settings.write_text(configured, encoding="utf-8")
             cpp = folder / "learning.cpp"
             exe = folder / "learning.exe"
-            cpp.write_text(HARNESS.replace("/* PRODUCTION */", production), encoding="utf-8")
+            cpp.write_text(HARNESS.replace("/* PRODUCTION */", production).replace("/* RTC_PRODUCTION */", rtc), encoding="utf-8")
             subprocess.run([compiler, "-std=c++17", "-Werror=format", "-DPLATFORMIO_ENV_NATIVE", "-I"+str(folder),
                             "-I"+str(headers), "-I"+str(ROOT / "lib/SS2K/include"),
                             "-I"+str(ROOT / "lib/ArduinoCompat/include"), str(cpp),
@@ -373,7 +464,7 @@ class TestPowerTableLearning(unittest.TestCase):
                              "gap", "stop", "blocked", "ftms", "epoch", "simulated", "poll_700ms", "small_moves", "cumulative_small_moves", "burst", "up", "down", "fraction",
                              "interior", "edge", "power_neighbor", "outlier", "grid", "grid_cadence", "bootstrap", "bootstrap_exact",
                              "anchor_epoch", "import", "random_surface", "notify_neighbors",
-                             "thermal_learning", "thermal_lookup", "thermal_gap", "room_temperature", "source_switch") + self.GATE_SCENARIOS)
+                             "thermal_learning", "thermal_lookup", "thermal_gap", "thermal_reboot", "room_temperature", "source_switch") + self.GATE_SCENARIOS)
 
     def test_configured_position_gate_diagnostics(self):
         self.run_scenarios(self.GATE_SCENARIOS, position_span=137)

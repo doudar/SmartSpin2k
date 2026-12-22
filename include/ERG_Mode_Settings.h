@@ -126,8 +126,8 @@ constexpr int ERG_SPINUP_BUCKETS = 5;
 // Cadence change from the reference before a trusted seek or proportional feedback compensates; smaller changes accumulate.
 // Keeps 1 RPM sensor/rider jitter from moving the motor.
 constexpr int ERG_CADENCE_FOLLOW_DEADBAND_RPM = 2;
-// Maximum cadence change proportional feedback compensates in one update; power feedback corrects any remainder.
-// A surge caused by a resistance drop must not immediately remove more resistance.
+// Normal cadence compensation per update. A rapid table seek may use twice this
+// amount after a measured crossing when cadence and power call for the same retreat.
 constexpr int ERG_CADENCE_COMPENSATION_MAX_RPM = 3;
 // Fraction of the table-predicted cadence move applied by steady-state cadence compensation on bikes that
 // report stepped resistance (Grupetto on a Peloton Bike+). There a full move on a 2 RPM change crossed a whole

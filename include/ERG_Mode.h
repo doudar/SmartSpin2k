@@ -55,6 +55,7 @@ class ErgMode {
     highPowerTransition          = false;
     boundedSeekTransition        = false;
     hasHighPowerRequest          = false;
+    rapidSeekResponse            = false;
     offsetSettledAt = offsetPosition = offsetCadence = 0;
     feedbackEarlyRetreatTarget   = INT32_MIN;
     feedbackUpdateValid         = false;
@@ -138,11 +139,11 @@ class ErgMode {
   double responseTrend              = 0;
   double responsePreviousTrend      = 0;
   int transitionTarget              = INT32_MIN;
-  // High transitions bound the residual; low trusted seeks limit prediction
-  // to nominal sensitivity without changing ordinary proportional feedback.
+  // A rapid crossing can span several delayed samples after a trusted seek.
   bool highPowerTransition          = false;
   bool boundedSeekTransition        = false;
   bool hasHighPowerRequest          = false;
+  bool rapidSeekResponse            = false;
   uint32_t offsetSettledAt           = 0;
   int32_t offsetPosition             = 0;
   int offsetCadence                  = 0;
@@ -171,6 +172,7 @@ class ErgMode {
 
   // calculate incline if setpoint is unchanged
   int32_t _inSetpointState();
+  float _limitSeekRetreat(float proposed, int cadence) const;
   int32_t _tableCorrection(int watts, int target, int cadence);
   void _observePowerResponse();
   void _trackControlMove(int32_t position);
@@ -179,10 +181,10 @@ class ErgMode {
   void _observeOffsetSettlement();
   bool _positionPredictionIsAccurate(int watts, int cadence, int32_t actualPosition);
   bool _tableHasSeekSupport() const;
-  bool _tableTargetIsTrusted(int watts, int cadence) const;
+  bool _canSeekTableTarget(int watts, int cadence) const;
   bool _tableTargetIsWithinMeasuredBounds(int watts, int cadence) const;
   bool _tableTargetIsUsable(int watts, int cadence) const;
-  int32_t _constrainedTablePosition(int watts, int cadence) const;
+  int32_t _lookupSeekPosition(int watts, int cadence) const;
   void _scoreTable(int watts, int cadence, bool accurate);
   void _startTrustedTableSeek(int32_t position, int seekCadence = -1);
   void _handleTrustedTableSeek();
