@@ -17,6 +17,8 @@
 static unsigned long ergTimer = millis() + ERG_MODE_DELAY;
 
 namespace {
+bool usingTablePower() { return powerTable->flywheel.source == PowerSource::Table; }
+
 double scheduledErgGain(double sensitivity, int operatingWatts, int cadence, bool& usedPowerTable, PowerTableSlopeStatus::Value& slopeStatus) {
   usedPowerTable = false;
 
@@ -53,6 +55,7 @@ void ErgMode::prepareMode() {
   highPowerTransition                     = false;
   boundedSeekTransition                   = false;
   hasHighPowerRequest                     = false;
+  rapidSeekResponse                       = false;
   offsetSettledAt = offsetPosition = offsetCadence = 0;
   feedbackEarlyRetreatTarget              = INT32_MIN;
   feedbackUpdateValid                     = false;
@@ -76,13 +79,40 @@ void ErgMode::_trackControlMove(int32_t position) {
 void ErgMode::runERG() {
   static PowerBuffer powerBuffer;
   static int loopCounter = 0;
+  static uint32_t lastHeatUpdate = 0;
+  const auto powerSample = rtConfig->watts.getValueSample();
+  const uint32_t now = millis();
+  const bool tablePowerMode = ss2k->usePowerTableForPower() && !powerSample.simulate;
+  auto& flywheel = powerTable->flywheel;
+  // Pairing alone says nothing about which device supplied these watts.
+  PowerSource source = powerSample.simulate ? PowerSource::None : powerSample.source;
+  if (tablePowerMode) {
+    source = PowerSource::Table;
+  } else if (source == PowerSource::Table || (source == PowerSource::Meter &&
+             (!spinBLEClient.connectedPM || now - powerSample.timestamp >= FlywheelTemperature::HOLD_MS))) {
+    source = PowerSource::None;
+  }
+  const bool sourceChanged = source != flywheel.source;
+  if (sourceChanged) {
+    // Discard partial sample windows, interpolation anchors and seek confidence.
+    // Keep committed rows and the homing calibration intact.
+    ++powerTable->positionEpoch;
+    resetTableConfidence();
+    flywheel.source = source;
+    if (tablePowerMode) prevWatts.setTarget(0);
+  }
+  if (source == PowerSource::Meter && (sourceChanged || now - lastHeatUpdate >= 500)) {
+    const auto raw = rtConfig->rawBrakePower.getValueSample();
+    lastHeatUpdate = millis();
+    flywheel.update(lastHeatUpdate, raw.timestamp, raw.source == PowerSource::Meter ? raw.value : 0);
+  }
 
   _observeOffsetSettlement();
   _observePowerResponse();
 
   // Record requested high-power history before active seek amendments or
   // cadence pauses can bypass ordinary compute. Keep this independent of
-  // seek bookkeeping: low-only rides retain their original prediction gain.
+  // seek bookkeeping: high requests also affect subsequent low targets.
   if (rtConfig->getFTMSMode() == FitnessMachineControlPointProcedure::SetTargetPower && rtConfig->watts.getTarget() > ErgControl::HIGH_GAIN_WATTS)
     hasHighPowerRequest = true;
 
@@ -104,10 +134,19 @@ void ErgMode::runERG() {
     tableSeekPidSeedValid = false;
   }
 
+  // Wait for the new source's first sample when switching in either direction.
+  // The table republishes watts even when cadence packets stop.
+  bool feedbackReady = tablePowerMode == (powerSample.source == PowerSource::Table);
+  if (tablePowerMode) {
+    const uint32_t cadenceTimestamp = rtConfig->cad.getValueTimestamp();
+    feedbackReady = feedbackReady && powerTable->_hasBeenLoadedThisSession && static_cast<uint32_t>(millis()) - cadenceTimestamp <= ERG_FEEDBACK_MAX_AGE_MS;
+  }
+
   _updateTableConfidence();
 
   // Seek safety gets the first look at fresh power, followed by cadence
   // compensation and acquisition before ordinary feedback may run.
+  if (!feedbackReady && isTableSeeking()) _stopTrustedTableSeek("table feedback unavailable", false, true);
   _handleTrustedTableSeek();
   _handleFeedbackWait();
 
@@ -168,7 +207,6 @@ void ErgMode::runERG() {
   // computeErg() deduplicates sensor samples and target values, so this event
   // gate consumes each observation at most once. computeErg() also limits
   // correction frequency, independently of table housekeeping.
-  const auto powerSample    = rtConfig->watts.getValueSample();
   const bool newPowerSample = prevWatts.getValueSample().timestamp != powerSample.timestamp;
   // Spin-up after a real stop: do not add resistance while the rider's cadence is still rising. Easing off is
   // still allowed. Riding without a stop of ERG_SPINUP_STOP_MS never arms this.
@@ -181,23 +219,27 @@ void ErgMode::runERG() {
   }
   _recordCadenceHistory(spinUpHold);
   const bool targetChanged  = prevWatts.getTarget() != rtConfig->watts.getTarget();
-  if (!spinUpHold && rtConfig->cad.getValue() > MIN_ERG_CADENCE / 2 && (newPowerSample || targetChanged) && rtConfig->getFTMSMode() == FitnessMachineControlPointProcedure::SetTargetPower &&
+  if (feedbackReady && !spinUpHold && rtConfig->cad.getValue() > MIN_ERG_CADENCE / 2 && (newPowerSample || targetChanged) &&
+      rtConfig->getFTMSMode() == FitnessMachineControlPointProcedure::SetTargetPower &&
       (spinBLEClient.connectedPM || rtConfig->watts.getTarget() || rtConfig->watts.getSimulate()) && !isTableSeeking() && !feedbackWaiting) {
     computeErg();
   }
 
-  if (ss2k->usePowerTableForPower()) {
+  if (tablePowerMode) {
     // only do this twice as often as ERG_MODE_DELAY
     static float previousPower             = 0;
+    if (sourceChanged) previousPower = 0;
     static unsigned long int pTab4pwrTimer = millis();
     int _smoothPWR                         = 0;
     if (millis() - pTab4pwrTimer > ERG_MODE_DELAY / 2) {
       // reset the timer.
       pTab4pwrTimer = millis();
+      const auto cadence = rtConfig->cad.getValueSample();
+      int referencePower = 0;
       // Lookup watts using the Power Table.
       if (powerTable->_hasBeenLoadedThisSession) {
         // Instead of directly outputting this, we should smooth the output by averaging it with the last value.
-        const int tablePower = powerTable->lookupWatts(rtConfig->cad.getValue(), ss2k->getCurrentPosition());
+        const int tablePower = powerTable->lookupWatts(cadence.value, ss2k->getCurrentPosition(), &referencePower);
         // A zero lookup only occurs with zero cadence or an invalid table, so
         // do not carry a previous power value after the rider has stopped.
         if (tablePower > 0) {
@@ -215,7 +257,15 @@ void ErgMode::runERG() {
           saveStateTimer = millis();
         }
       }
-      rtConfig->watts.setValue(_smoothPWR);
+      // Without a fresh standalone meter, use uncorrected table watts as a heat proxy.
+      // A held cadence cannot keep heating after its last real packet expires.
+      const auto raw = rtConfig->rawBrakePower.getValueSample();
+      const uint32_t heatTime = millis();
+      if (raw.source == PowerSource::Meter && heatTime - raw.timestamp < FlywheelTemperature::HOLD_MS)
+        flywheel.update(heatTime, raw.timestamp, raw.value);
+      else
+        flywheel.update(heatTime, cadence.timestamp, cadence.simulate ? 0 : referencePower);
+      rtConfig->watts.setValue(_smoothPWR, PowerSource::Table);
       previousPower = (rtConfig->watts.getValue() + previousPower) / 2;
     }
   }
@@ -269,9 +319,9 @@ void ErgMode::computeErg() {
     int32_t adjustment = 0;
     // A seek has already followed its accepted amendment. Do not replay that
     // feed-forward delta on handoff; feedback also covers sub-padding changes.
-    if (!amendedTrustedSeek && rtConfig->getHomed() && _tableTargetIsTrusted(target, cadence)) {
-      const int32_t before = _constrainedTablePosition(this->prevWatts.getTarget(), cadence);
-      const int32_t after  = _constrainedTablePosition(target, cadence);
+    if (!amendedTrustedSeek && rtConfig->getHomed() && _canSeekTableTarget(target, cadence)) {
+      const int32_t before = _lookupSeekPosition(this->prevWatts.getTarget(), cadence);
+      const int32_t after  = _lookupSeekPosition(target, cadence);
       if (before != RETURN_ERROR && after != RETURN_ERROR && (static_cast<int64_t>(after) - before) * targetDelta > 0) adjustment = after - before;
     }
     const int32_t base     = this->prevWatts.getValueSample().timestamp == powerSample.timestamp ? static_cast<int32_t>(rtConfig->getTargetIncline()) : _inSetpointState();
@@ -281,10 +331,10 @@ void ErgMode::computeErg() {
   }
   if (targetChanged && abs(this->prevWatts.getTarget() - target) > ERG_MODE_PID_WINDOW) transitionTarget = target;
   if (targetChanged) tableCorrectionNeedsProgress = false;
-  if (rtConfig->getHomed() && targetChanged && (abs(this->prevWatts.getTarget() - target) > ERG_MODE_PID_WINDOW || _tableTargetIsTrusted(target, cadence))) {
+  if (rtConfig->getHomed() && targetChanged && (abs(this->prevWatts.getTarget() - target) > ERG_MODE_PID_WINDOW || _canSeekTableTarget(target, cadence))) {
     result = _setPointChangeState();
   } else if (!tableCorrectionNeedsProgress && rtConfig->getHomed() && cadenceReference > MIN_ERG_CADENCE && abs(cadence - cadenceReference) >= ERG_TABLE_CADENCE_SEEK_RPM &&
-             _tableTargetIsTrusted(target, cadence)) {
+             _canSeekTableTarget(target, cadence)) {
     // Preserve the correction already learned by feedback. A cadence change
     // needs the difference between two table positions, not a new absolute
     // position that discards the bike's current offset from the surface.
@@ -324,27 +374,27 @@ int32_t ErgMode::_setPointChangeState() {
   const int currentCadence = rtConfig->cad.getValue();
   const int currentTarget  = rtConfig->watts.getTarget();
 
-  // Once this part of the surface has repeatedly predicted the real bike,
-  // use it as a true feed-forward command. PID remains responsible for
-  // overshoot recovery and steady-state maintenance.
-  if (_tableTargetIsTrusted(currentTarget, currentCadence)) {
+  if (_canSeekTableTarget(currentTarget, currentCadence)) {
+    // In table mode seek the same surface that produces the reported watts.
+    // Only independent power feedback warrants offsets or a partial approach.
+    const bool tablePower = usingTablePower();
     // A constrained sparse curve still has uncertainty outside its measured
     // coverage. Approach the near side of the power window there and let
     // measured feedback finish the transition. Retain ordinary table seeks
     // when the cadence-curve estimate is unavailable.
     // A stepped-feedback recovery drop is sized at the cadence the rider will settle back to.
     const char* cadenceSource    = "current";
-    const int seekCadence        = _dropSeekCadence(currentTarget, currentCadence, cadenceSource);
-    const bool extrapolatedCurve = !_tableTargetIsWithinMeasuredBounds(currentTarget, seekCadence) &&
-                                   ErgControl::constrainedTablePosition(powerTable->ptData, currentTarget, seekCadence) != RETURN_ERROR;
+    const int seekCadence        = tablePower ? currentCadence : _dropSeekCadence(currentTarget, currentCadence, cadenceSource);
+    const bool extrapolatedCurve = !tablePower && !_tableTargetIsWithinMeasuredBounds(currentTarget, seekCadence) &&
+                                   ErgControl::constrainedTablePosition(powerTable->ptData, powerTable->referenceWatts(currentTarget), seekCadence) != RETURN_ERROR;
     const int seekWatts          = currentTarget + (extrapolatedCurve ? (mode == Mode::INCREASING ? -ERG_MODE_PID_WINDOW : ERG_MODE_PID_WINDOW) : 0);
-    int32_t tableResult          = _constrainedTablePosition(seekWatts, seekCadence);
+    int32_t tableResult          = _lookupSeekPosition(seekWatts, seekCadence);
     // Preserve the local feedback offset for a large step only when the
     // present power/cadence observation is quiet and the motor has stopped.
-    if (tableResult != RETURN_ERROR && abs(currentTarget - prevWatts.getTarget()) > ERG_TABLE_CORRECTION_WATTS && !ss2k->stepperIsRunning &&
+    if (!tablePower && tableResult != RETURN_ERROR && abs(currentTarget - prevWatts.getTarget()) > ERG_TABLE_CORRECTION_WATTS && !ss2k->stepperIsRunning &&
         currentCadence == prevCadence.getValue() && std::abs(responseTrend) < ErgControl::ERG_TRANSIENT_MIN_TREND_WPS &&
         std::abs(responsePreviousTrend) < ErgControl::ERG_TRANSIENT_MIN_TREND_WPS) {
-      const int32_t measuredPosition = _constrainedTablePosition(rtConfig->watts.getValue(), currentCadence);
+      const int32_t measuredPosition = _lookupSeekPosition(rtConfig->watts.getValue(), currentCadence);
       if (measuredPosition != RETURN_ERROR) {
         const int64_t anchored = static_cast<int64_t>(tableResult) + ss2k->getCurrentPosition() - measuredPosition;
         // A high transition must not turn lagged power or an extrapolated
@@ -355,7 +405,7 @@ int32_t ErgMode::_setPointChangeState() {
         const bool sampleSettled = static_cast<int32_t>(rtConfig->watts.getValueSample().timestamp - offsetSettledAt) >= static_cast<int32_t>(ERG_FEEDBACK_SETTLE_MS);
         const bool conservativeOffset = (anchored - tableResult) * (mode == Mode::INCREASING ? 1 : -1) <= 0;
         const bool sourceMeasured = _tableTargetIsWithinMeasuredBounds(rtConfig->watts.getValue(), currentCadence) &&
-                                    ErgControl::hasLocalMeasuredPowerSupport(powerTable->ptData, rtConfig->watts.getValue(), currentCadence);
+                                    ErgControl::hasLocalMeasuredPowerSupport(powerTable->ptData, powerTable->referenceWatts(rtConfig->watts.getValue()), currentCadence);
         const bool highTransition = highPowerTransition || currentTarget > ErgControl::HIGH_GAIN_WATTS;
         const bool offsetAllowed = !highTransition || (sourceMeasured && (!extrapolatedCurve || conservativeOffset || sampleSettled));
         if (offsetAllowed && anchored > rtConfig->getMinStep() && anchored < rtConfig->getMaxStep()) {
@@ -528,7 +578,9 @@ bool ErgMode::_positionPredictionIsAccurate(int watts, int cadence, int32_t actu
   return ErgControl::positionMatchesPowerWindow(actualPosition, lowPosition, highPosition, ERG_TABLE_POSITION_PADDING_STEPS);
 }
 
-bool ErgMode::_tableTargetIsWithinMeasuredBounds(int watts, int cadence) const { return ErgControl::recordedTableBounds(powerTable->ptData).contains(watts, cadence); }
+bool ErgMode::_tableTargetIsWithinMeasuredBounds(int watts, int cadence) const {
+  return ErgControl::recordedTableBounds(powerTable->ptData).contains(powerTable->referenceWatts(watts), cadence);
+}
 
 bool ErgMode::_tableTargetIsUsable(int watts, int cadence) const {
   // Forward lookup already interpolates sparse rows at equal torque and
@@ -546,21 +598,26 @@ bool ErgMode::_tableTargetIsUsable(int watts, int cadence) const {
 bool ErgMode::_tableHasSeekSupport() const {
   if (powerTable->hasErgSeekSupport()) return true;
   // Overlapping measured row pairs can constrain a sparse surface before it
-  // has two complete rows. Runtime confidence is still required for trust.
-  return ErgControl::constrainedTablePosition(powerTable->ptData, rtConfig->watts.getTarget(), rtConfig->cad.getValue()) != RETURN_ERROR;
+  // has two complete rows.
+  return ErgControl::constrainedTablePosition(powerTable->ptData, powerTable->referenceWatts(rtConfig->watts.getTarget()), rtConfig->cad.getValue()) != RETURN_ERROR;
 }
 
-int32_t ErgMode::_constrainedTablePosition(int watts, int cadence) const {
-  const int32_t constrained = ErgControl::constrainedTablePosition(powerTable->ptData, watts, cadence);
+int32_t ErgMode::_lookupSeekPosition(int watts, int cadence) const {
+  if (usingTablePower()) return powerTable->lookup(watts, cadence);
+  const int32_t constrained = ErgControl::constrainedTablePosition(powerTable->ptData, powerTable->referenceWatts(watts), cadence);
   const int32_t original    = powerTable->lookup(watts, cadence);
   if (constrained == RETURN_ERROR) return original;
   if (original == RETURN_ERROR) return constrained;
   return static_cast<int32_t>(std::round(original + ERG_TABLE_CURVE_BLEND * (static_cast<double>(constrained) - original)));
 }
 
-bool ErgMode::_tableTargetIsTrusted(int watts, int cadence) const { return tableConfidence.trusted() && _tableHasSeekSupport() && _tableTargetIsUsable(watts, cadence); }
+bool ErgMode::_canSeekTableTarget(int watts, int cadence) const {
+  return (usingTablePower() || tableConfidence.trusted()) && _tableHasSeekSupport() && _tableTargetIsUsable(watts, cadence);
+}
 
 void ErgMode::_scoreTable(int watts, int cadence, bool accurate) {
+  // A settled table-derived seek cannot validate the table that produced it.
+  if (usingTablePower()) return;
   const bool changed = tableConfidence.update(accurate);
   if (changed) {
     SS2K_LOG(ERG_MODE_LOG_TAG, "Power table is now %s after evidence at %dw/%drpm (confidence %u)", tableConfidence.trusted() ? "trusted" : "untrusted", watts, cadence,
@@ -597,7 +654,8 @@ void ErgMode::_updateTableConfidence() {
     return;
   }
 
-  const auto sample      = rtConfig->watts.getValueSample();
+  const auto sample = rtConfig->watts.getValueSample();
+  if (sample.source == PowerSource::Table) return;
   const uint32_t now     = millis();
   const int cadence      = rtConfig->cad.getValue();
   const int32_t position = ss2k->getCurrentPosition();
@@ -634,7 +692,8 @@ unsigned long ErgMode::_trustedTableMoveDeadline(int32_t position) const {
 }
 
 void ErgMode::_startTrustedTableSeek(int32_t position, int seekCadence) {
-  boundedSeekTransition = true;
+  boundedSeekTransition        = true;
+  rapidSeekResponse            = false;
   tableCorrectionNeedsProgress = true;
   if (!isTableSeeking() && !feedbackWaiting) controlMinimum = controlMaximum = ss2k->getCurrentPosition();
   _trackControlMove(position);
@@ -655,7 +714,7 @@ void ErgMode::_startTrustedTableSeek(int32_t position, int seekCadence) {
   tableSeekFirstArrivalValid = false;
   tableSeekStartWatts        = rtConfig->watts.getValue();
   tableSeekStartCadence      = rtConfig->cad.getValue();
-  tableSeekOffset            = position - _constrainedTablePosition(tableSeekTargetWatts, tableSeekCadence);
+  tableSeekOffset            = position - _lookupSeekPosition(tableSeekTargetWatts, tableSeekCadence);
   feedbackWaiting            = false;
   SS2K_LOG(ERG_MODE_LOG_TAG, "Trusted table seek%s: %dw/%drpm directly to %d", _tableTargetIsWithinMeasuredBounds(tableSeekTargetWatts, tableSeekCadence) ? "" : " (extrapolated)",
            tableSeekTargetWatts, tableSeekCadence, position);
@@ -733,7 +792,10 @@ void ErgMode::_handleTrustedTableSeek() {
     return;
   }
 
-  const double sustainedTrend = responseTrend * responsePreviousTrend > 0 ? responseTrend : 0;
+  // Smoothed table watts keep rising or falling after the motor stops.
+  // Projecting that lag as meter acceleration cancels a correct seek.
+  const bool tablePower       = usingTablePower();
+  const double sustainedTrend = !tablePower && responseTrend * responsePreviousTrend > 0 ? responseTrend : 0;
   if ((mode == Mode::INCREASING && watts >= tableSeekTargetWatts - ErgControl::ERG_TRANSIENT_APPROACH_WATTS && sustainedTrend >= ErgControl::ERG_TRANSIENT_MIN_TREND_WPS &&
        watts + sustainedTrend * ErgControl::ERG_TRANSIENT_BRAKING_SECONDS > tableSeekTargetWatts + ERG_MODE_PID_WINDOW) ||
       (mode == Mode::DECREASING && watts <= tableSeekTargetWatts + ErgControl::ERG_TRANSIENT_APPROACH_WATTS && sustainedTrend <= -ErgControl::ERG_TRANSIENT_MIN_TREND_WPS &&
@@ -751,15 +813,15 @@ void ErgMode::_handleTrustedTableSeek() {
   // (down from a fast effort, or up from a low-cadence climb); once it gets there the seek follows cadence as usual.
   if (tableSeekDropCadence && (targetAmended || cadence * tableSeekDropDirection >= tableSeekCadence * tableSeekDropDirection)) tableSeekDropCadence = false;
   if (!tableSeekDropCadence && (targetAmended || abs(cadence - tableSeekCadence) >= ERG_CADENCE_FOLLOW_DEADBAND_RPM)) {
-    if (!_tableTargetIsTrusted(tableSeekTargetWatts, cadence)) {
+    if (!_canSeekTableTarget(tableSeekTargetWatts, cadence)) {
       _stopTrustedTableSeek("cadence lookup is no longer usable", true, true);
       return;
     }
-    const int32_t lookupPosition   = _constrainedTablePosition(tableSeekTargetWatts, cadence);
+    const int32_t lookupPosition   = _lookupSeekPosition(tableSeekTargetWatts, cadence);
     const int64_t adjustedPosition = static_cast<int64_t>(lookupPosition) + tableSeekOffset;
     int32_t cadencePosition        = adjustedPosition > rtConfig->getMinStep() && adjustedPosition < rtConfig->getMaxStep() ? static_cast<int32_t>(adjustedPosition) : RETURN_ERROR;
     double cadenceSlope;
-    if (!targetAmended && ErgControl::measuredCadenceSlope(powerTable->ptData, tableSeekTargetWatts, cadence, cadenceSlope)) {
+    if (!tablePower && !targetAmended && ErgControl::measuredCadenceSlope(powerTable->ptData, powerTable->referenceWatts(tableSeekTargetWatts), cadence, cadenceSlope)) {
       const double position = tableSeekPosition + cadenceSlope * (cadence - tableSeekCadence);
       if (position > rtConfig->getMinStep() && position < rtConfig->getMaxStep()) cadencePosition = static_cast<int32_t>(std::round(position));
     }
@@ -794,10 +856,10 @@ void ErgMode::_handleTrustedTableSeek() {
   // Cadence retargeting can repeatedly restart settling. Once the original
   // move has produced a response, let normal feedback finish the correction
   // if it has a measured cadence slope to continue that compensation.
-  if (cadence != tableSeekStartCadence && tableSeekFirstArrivalValid &&
+  if (!tablePower && cadence != tableSeekStartCadence && tableSeekFirstArrivalValid &&
       static_cast<int32_t>(powerSample.timestamp - tableSeekFirstArrivedAt) >= static_cast<int32_t>(ERG_FEEDBACK_SETTLE_MS) &&
       progress >= std::max(ERG_FEEDBACK_MIN_RESPONSE_WATTS, abs(startingError) / ERG_FEEDBACK_RESPONSE_DIVISOR) && abs(remainingError) > ERG_MODE_PID_WINDOW &&
-      ErgControl::approachingError(remainingError, responseTrend) != 0 && ErgControl::measuredCadenceSlope(powerTable->ptData, target, cadence, responseCadenceSlope)) {
+      ErgControl::approachingError(remainingError, responseTrend) != 0 && ErgControl::measuredCadenceSlope(powerTable->ptData, powerTable->referenceWatts(target), cadence, responseCadenceSlope)) {
     _stopTrustedTableSeek("initial table response acquired");
     return;
   }
@@ -861,6 +923,23 @@ void ErgMode::_handleTrustedTableSeek() {
   }
 }
 
+// Limit the combined feedback and cadence move to the near edge of the
+// seek's power window. Keep the original offset and follow the current RPM.
+// A moving boundary can shorten a retreat, never reverse or enlarge it.
+float ErgMode::_limitSeekRetreat(float proposed, int cadence) const {
+  const float current   = ss2k->getCurrentPosition();
+  const bool increasing = tableSeekTargetWatts > tableSeekStartWatts;
+  if (increasing ? proposed >= current : proposed <= current) return proposed;
+  if (!_canSeekTableTarget(tableSeekTargetWatts, cadence)) return proposed;
+
+  const int edgeWatts = tableSeekTargetWatts + (increasing ? -ERG_MODE_PID_WINDOW : ERG_MODE_PID_WINDOW);
+  const int32_t edge  = _lookupSeekPosition(edgeWatts, cadence);
+  const int64_t limit = static_cast<int64_t>(edge) + tableSeekOffset;
+  if (edge == RETURN_ERROR || limit <= rtConfig->getMinStep() || limit >= rtConfig->getMaxStep()) return proposed;
+  const float boundary = static_cast<float>(limit);
+  return increasing ? std::max(proposed, std::min(current, boundary)) : std::min(proposed, std::max(current, boundary));
+}
+
 // Incremental position feedback, with gain scheduling and power-trend braking.
 int32_t ErgMode::_inSetpointState() {
   const int watts         = rtConfig->watts.getValue();
@@ -876,22 +955,31 @@ int32_t ErgMode::_inSetpointState() {
     tableCorrectionNeedsProgress = false;
   }
   if (_steppedHold(measuredError)) return static_cast<int32_t>(rtConfig->getTargetIncline());
+
+  // A safety crossing can hand off before the motor arrives. Never extend
+  // the guard by following subsequent changes of cadence.
+  const int seekDelta         = target - tableSeekStartWatts;
+  const uint32_t responseFrom = tableSeekFirstArrivalValid ? tableSeekFirstArrivedAt : tableSeekStartedAt;
+  const bool acquiringSeek    = boundedSeekTransition && target == tableSeekTargetWatts && !highPowerTransition && !tableSeekHadHighTarget &&
+                                !usingTablePower() && rtConfig->getHomed() && abs(seekDelta) > ERG_TABLE_CORRECTION_WATTS &&
+                                static_cast<uint32_t>(millis()) - responseFrom < ERG_FEEDBACK_TIMEOUT_MS;
+  if (!acquiringSeek) rapidSeekResponse = false;
   if ((tableCorrectionNeedsProgress || transitionTarget == target) && (measuredError * sustainedTrend <= 0 || abs(measuredError) <= ErgControl::ERG_TRANSIENT_APPROACH_WATTS) &&
       std::abs(sustainedTrend) >= ErgControl::ERG_TRANSIENT_MIN_TREND_WPS) {
     const int projectedError = measuredError - static_cast<int>(std::round(sustainedTrend * ErgControl::ERG_TRANSIENT_BRAKING_SECONDS));
-    // At a high target, a confirmed response moving away from the request
-    // retains nominal predictive authority without above-default amplification.
-    // Approaches and low recoveries retain their residual bound; zero measured
-    // residual holds still. After a high request, low trusted seeks retain
-    // nominal predictive braking without above-default amplification.
-    // Low-only sessions keep the original low-target prediction behavior.
+    // A forecast beyond the entire approach window on the far side of
+    // the target can be delayed flywheel acceleration. Bound this and the
+    // next few corrections together, including when the meter catches up.
+    if (acquiringSeek && projectedError * seekDelta < 0 && abs(projectedError) > ErgControl::ERG_TRANSIENT_APPROACH_WATTS) rapidSeekResponse = true;
+    // Retain the existing high-power divergence and recovery rules. During
+    // a rapid crossing the forecast may reverse, but never enlarge, the error.
     error = projectedError;
     if (target > ErgControl::HIGH_GAIN_WATTS && measuredError * sustainedTrend < 0) {
       const double sensitivity = ErgControl::sanitizeSensitivity(userConfig->getERGSensitivity());
       const double predictionScale = std::min(1.0, ERG_SENSITIVITY / sensitivity);
       const int predictionLimit = std::max(abs(measuredError), static_cast<int>(std::round(std::abs(projectedError) * predictionScale)));
       error = std::max(-predictionLimit, std::min(predictionLimit, projectedError));
-    } else if (highPowerTransition || target > ErgControl::HIGH_GAIN_WATTS) {
+    } else if (rapidSeekResponse || highPowerTransition || target > ErgControl::HIGH_GAIN_WATTS) {
       error = std::max(-abs(measuredError), std::min(abs(measuredError), projectedError));
     } else if (hasHighPowerRequest && boundedSeekTransition) {
       const double sensitivity = ErgControl::sanitizeSensitivity(userConfig->getERGSensitivity());
@@ -973,10 +1061,15 @@ int32_t ErgMode::_inSetpointState() {
   const int cadence = rtConfig->cad.getValue();
   double cadenceSlope;
   if (target == prevWatts.getTarget() && cadenceReference > MIN_ERG_CADENCE && abs(cadence - cadenceReference) >= ERG_CADENCE_FOLLOW_DEADBAND_RPM &&
-      tableConfidence.trusted() && ErgControl::measuredCadenceSlope(powerTable->ptData, target, cadence, cadenceSlope)) {
-    // Cap the compensation: a surge that the last resistance drop caused would otherwise remove more resistance at once.
-    // _updateValues() refreshes the reference after a move, so power feedback corrects the remainder.
-    const int cadenceDelta   = std::max(-ERG_CADENCE_COMPENSATION_MAX_RPM, std::min(ERG_CADENCE_COMPENSATION_MAX_RPM, cadence - cadenceReference));
+      tableConfidence.trusted() && ErgControl::measuredCadenceSlope(powerTable->ptData, powerTable->referenceWatts(target), cadence, cadenceSlope)) {
+    // After a rapid crossing the rider can accelerate faster than ordinary
+    // cadence following. Allow one extra increment only when measured power
+    // has crossed the target and both corrections are backing out of the seek.
+    const int rpmChange = cadence - cadenceReference;
+    const bool catchUp  = rapidSeekResponse && !tableSeekPidSeedValid && seekDelta * measuredError < 0 && rpmChange * measuredError < 0 &&
+                          error * measuredError > 0 && abs(measuredError) <= ErgControl::ERG_TRANSIENT_APPROACH_WATTS;
+    const int rpmLimit     = catchUp ? 2 * ERG_CADENCE_COMPENSATION_MAX_RPM : ERG_CADENCE_COMPENSATION_MAX_RPM;
+    const int cadenceDelta = std::max(-rpmLimit, std::min(rpmLimit, rpmChange));
     // Stepped-resistance bikes apply half the move (see ERG_STEPPED_CADENCE_COMPENSATION_GAIN); others the full move.
     const double cadenceGain = _hasSteppedFeedback() ? ERG_STEPPED_CADENCE_COMPENSATION_GAIN : 1.0;
     const double cadenceMove = cadenceGain * cadenceSlope * cadenceDelta;
@@ -996,6 +1089,16 @@ int32_t ErgMode::_inSetpointState() {
     }
   }
   newIncline = std::max(static_cast<float>(ss2k->getCurrentPosition() - maxChange), std::min(static_cast<float>(ss2k->getCurrentPosition() + maxChange), newIncline));
+  // A safety crossing always gets an immediate correction. A persistent
+  // miss or two severe and worsening readings also override the position
+  // limit, while retaining the measured-error bound on prediction.
+  if (rapidSeekResponse && !tableSeekPidSeedValid) {
+    const bool levelMiss = responsePreviousFresh && abs(measuredError) > ERG_MODE_PID_WINDOW && std::abs(responseTrend) < ErgControl::ERG_TRANSIENT_MIN_TREND_WPS &&
+                           abs(cadence - prevCadence.getValue()) < ERG_CADENCE_FOLLOW_DEADBAND_RPM;
+    const bool worsening = responsePreviousFresh && abs(previousError) > ErgControl::ERG_TRANSIENT_APPROACH_WATTS &&
+                           previousError * measuredError > 0 && abs(measuredError) > abs(previousError);
+    if (!levelMiss && !worsening) newIncline = _limitSeekRetreat(newIncline, cadence);
+  }
   if (tableSeekPidSeedValid) {
     if (watts > target) {
       newIncline = std::min(newIncline, static_cast<float>(tableSeekPidSeedPosition));
@@ -1074,7 +1177,7 @@ int ErgMode::_dropSeekCadence(int target, int cadence, const char*& source) {
   if (remembered > ceiling) source = "capped";
   // A held cadence above the rider's is a recovery after a low-cadence climb: the rider spins back up to it.
   const int chosen = std::min(ceiling, std::max(remembered, floor));
-  if (chosen == cadence || !_tableTargetIsTrusted(target, chosen)) {
+  if (chosen == cadence || !_canSeekTableTarget(target, chosen)) {
     source = "current";
     return cadence;
   }
@@ -1149,11 +1252,11 @@ void ErgMode::_spinUpEase(int cadence) {
   if (target <= 0 || easeCadence <= MIN_ERG_CADENCE) return;
   // A table-sized move needs seek support at the cadence it is sized for (two supported rows, or a constrained
   // curve there); a non-error forward lookup from an incomplete table is not enough (Codex review, #775).
-  if (!powerTable->hasErgSeekSupport() && ErgControl::constrainedTablePosition(powerTable->ptData, target, easeCadence) == RETURN_ERROR) {
+  if (!powerTable->hasErgSeekSupport() && ErgControl::constrainedTablePosition(powerTable->ptData, powerTable->referenceWatts(target), easeCadence) == RETURN_ERROR) {
     SS2K_LOG(ERG_MODE_LOG_TAG, "Spin-up: no easing for %dw at %d rpm (no table support)", target, easeCadence);
     return;
   }
-  const int32_t position = _constrainedTablePosition(target, easeCadence);
+  const int32_t position = _lookupSeekPosition(target, easeCadence);
   if (position == RETURN_ERROR || position <= rtConfig->getMinStep() || position >= ss2k->getCurrentPosition() - ERG_TABLE_SETTLED_POSITION_STEPS) {
     SS2K_LOG(ERG_MODE_LOG_TAG, "Spin-up: no easing for %dw at %d rpm (table %ld, knob %ld)", target, easeCadence, static_cast<long>(position),
              static_cast<long>(ss2k->getCurrentPosition()));

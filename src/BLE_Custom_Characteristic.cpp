@@ -861,13 +861,23 @@ std::vector<uint8_t> BLE_ss2kCustomCharacteristic::process(const std::string& rx
       break;
     }
 
+    case BLE_roomTemperatureF:  // 0x39
+      returnLength = 2;
+      if ((rxValue[0] == cc_read && rxValue.size() == 2) ||
+          (rxValue[0] == cc_write && rxValue.size() == 4 && userConfig->setRoomTemperatureF(get_le16(pData + 2)))) {
+        returnValue[0] = cc_success;
+        put_le16(&returnValue[2], userConfig->getRoomTemperatureF());
+        returnLength = 4;
+      }
+      break;
+
     case BLE_capabilities:  // 0x36
       returnLength = 2;
       if (rxValue[0] == cc_read && rxValue.size() == 2) {
         returnValue.resize(7);  // The default 2-byte-read buffer is 6 bytes.
         returnValue[0] = cc_success;
         returnValue[2] = CUSTOM_CAPABILITIES_VERSION;
-        put_le32(&returnValue[3], customCharacteristicCapabilities() | SS2K_CAP_DIRCON_OTA_2K | SS2K_CAP_BLE_OTA_WINDOW4);
+        put_le32(&returnValue[3], customCharacteristicCapabilities() | SS2K_CAP_DIRCON_OTA_2K | SS2K_CAP_BLE_OTA_WINDOW4 | SS2K_CAP_ROOM_TEMPERATURE);
         returnLength = 7;
       }
       break;
@@ -928,6 +938,12 @@ void BLE_ss2kCustomCharacteristic::parseNemit() {
   if (userConfig->getInclineMultiplier() != _oldParams.getInclineMultiplier()) {
     _oldParams.setInclineMultiplier(userConfig->getInclineMultiplier());
     BLE_ss2kCustomCharacteristic::notify(BLE_inclineMultiplier);
+    return;
+  }
+
+  if (userConfig->getRoomTemperatureF() != _oldParams.getRoomTemperatureF()) {
+    _oldParams.setRoomTemperatureF(userConfig->getRoomTemperatureF());
+    BLE_ss2kCustomCharacteristic::notify(BLE_roomTemperatureF);
     return;
   }
 

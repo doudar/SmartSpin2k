@@ -103,6 +103,7 @@ The generated SS2kProtocol definitions describe each command.
 |BLE_capabilities          |0x36   |bytes|Read-only capability report, version + uint32 LE bits|
 |Forget peer |0x37 |action|Revokes the requesting companion on every transport|
 |Firmware stream |0x38 |bytes|Authenticated begin, chunk, finish and abort commands|
+|BLE_roomTemperatureF |0x39 |uint16 LE|Room temperature in whole °F, 32–110 inclusive, default 72. Read, write and notify. Save with 0x18.|
 
 *syncMode will disable the movement of the stepper motor by forcing stepperPosition = targetPosition prior to the motor control. While this mode is enabled, it allows the client to set parameters like incline and shifterPosition without moving the motor from it's current position. Once the parameters are set, this mode should be turned back off and SS2K will resume normal operation.
 
@@ -210,6 +211,7 @@ Read-only report of optional firmware behaviours.
 | 1 | Paired settings and authenticated firmware streaming |
 | 2 | The authenticated DirCon updater can send one complete encrypted record carrying up to 2,048 image bytes after its successful BEGIN |
 | 3 | The authenticated BLE updater can have up to four single-value, write-without-response chunks awaiting encrypted offset acknowledgments |
+| 4 | Room temperature is configurable through 0x39 and included in the settings snapshot as `roomTemperatureF` |
 
 The app checks the associated capability for each transport. BLE also requires the characteristic to advertise write without response. Fragmented BLE writes and older peers use the existing stop-and-wait transfer. The receiver acknowledges each chunk after accepting its bytes and checks the entire image before selecting the new boot partition.
 

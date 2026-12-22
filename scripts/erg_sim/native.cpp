@@ -236,7 +236,12 @@ int main() {
       pollVirtualBle();
 #else
       // Deliberate component seam: not a transport-integrated firmware test.
-      if (fresh & 1) rtConfig->watts.setValue(watts, false);
+      if (fresh & 1) {
+#if __has_include("FlywheelTemperature.h")  // The comparison runner also builds earlier firmware revisions.
+        rtConfig->rawBrakePower.setValue(watts);
+#endif
+        rtConfig->watts.setValue(watts, false);
+      }
       if (fresh & 2) rtConfig->cad.setValue(cadence, false);
       if (target >= 0) rtConfig->watts.setTarget(target);
       if ((fresh & 1) && resistance >= 0) rtConfig->resistance.setValue(resistance, false);
