@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Hardware
 
 
-## [26.12.8]
+## [26.12.22]
 
 ### Added
 
