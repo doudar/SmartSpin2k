@@ -38,6 +38,9 @@ int main() {
   JsonDocument api;
   // Defaults: empty password key, not set, and no removed settings.
   assert(!deserializeJson(api, config.returnJSON()));
+  assert(api["roomTemperatureF"] == 72);
+  assert(config.setRoomTemperatureF(65));
+  assert(!config.setRoomTemperatureF(31) && !config.setRoomTemperatureF(111));
   assert(api["password"].is<const char*>() && strcmp(api["password"].as<const char*>(), "") == 0);
   assert(api["passwordSet"].is<bool>() && api["passwordSet"] == false);
   assert(api["firmwareUpdateURL"].isNull() && api["autoUpdate"].isNull());
@@ -47,6 +50,7 @@ int main() {
   std::string client = config.returnJSON().c_str();
   assert(client.find(secret) == std::string::npos);
   assert(!deserializeJson(api, client));
+  assert(api["roomTemperatureF"] == 65);
   assert(strcmp(api["password"].as<const char*>(), "") == 0);
   assert(api["passwordSet"] == true);
 
@@ -56,12 +60,14 @@ int main() {
   assert(strcmp(saved["password"].as<const char*>(), secret.c_str()) == 0);
   assert(saved["firmwareUpdateURL"].isNull() && saved["autoUpdate"].isNull());
   restored.loadFromLittleFS();
+  assert(saved["roomTemperatureF"] == 65 && restored.getRoomTemperatureF() == 65);
   assert(strcmp(restored.getPassword(), secret.c_str()) == 0);
 
   // Legacy files that still carry the removed settings load normally.
   fileContents = R"({"firmwareUpdateURL":"http://x/","autoUpdate":true,"ssid":"home","password":"legacy-pass","shiftStep":123,"deviceName":"bike"})";
   userParameters legacy;
   legacy.loadFromLittleFS();
+  assert(legacy.getRoomTemperatureF() == 72);
   assert(strcmp(legacy.getSsid(), "home") == 0);
   assert(strcmp(legacy.getPassword(), "legacy-pass") == 0);
   assert(legacy.getShiftStep() == 123);

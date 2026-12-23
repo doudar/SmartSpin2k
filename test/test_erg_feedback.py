@@ -29,6 +29,7 @@ HARNESS = r'''
 #include <string>
 #include <vector>
 #include "ERG_Mode.h"
+#include "Power_Table.h"
 #include "ByteUtils.h"
 uint32_t clockMs = 100;
 std::vector<std::string> logs;
@@ -50,7 +51,8 @@ struct SS2K {
   bool stepperIsRunning=false, resetPowerTableFlag=false;
   int32_t getCurrentPosition() { return current; }
   int32_t getTargetPosition() { return target; }
-  bool usePowerTableForPower() { return false; }
+  bool tablePower=false;
+  bool usePowerTableForPower() { return tablePower; }
 } motor;
 SS2K* ss2k = &motor;
 struct { bool connectedPM=true; } spinBLEClient;
@@ -58,32 +60,34 @@ struct { int spinDownFlag=0; } spinBLEServer;
 struct { void remove(const char*) {} } LittleFS;
 void PowerBuffer::reset() { for(auto& entry:powerEntry) entry.readings=0; }
 int PowerBuffer::getReadings() { int n=0; for(const auto& entry:powerEntry) n+=entry.readings!=0; return n; }
-struct PowerTable {
-  PTData ptData;
-  uint32_t positionEpoch=0;
-  PTHelpers helpers;
+struct TestPowerTable : PowerTable {
+  TestPowerTable() { _hasBeenLoadedThisSession=true; }
   bool surface=false, sloped=false, failHighCadence=false, realSlope=false;
-  bool saveFlag=false, _hasBeenLoadedThisSession=true;
   bool saveSucceeds=true;
   int saves=0;
   int lookupResult=11866, cadenceSlope=0, wattSlope=12, samples=0, loads=0;
   bool lookupErgSlope(int watts, int cadence, double& slope, PowerTableSlopeStatus::Value* status) {
-    if(realSlope) return helpers.lookupErgSlope(watts,cadence,slope,ptData,status);
+    if(realSlope) return PowerTable::lookupErgSlope(watts,cadence,slope,status);
     *status=PowerTableSlopeStatus::InsufficientRows;return false;
   }
   int lookup(int watts,int cadence) {
     if(failHighCadence && cadence>=100) return RETURN_ERROR;
-    return surface ? helpers.lookup(watts,cadence,ptData) : sloped ? lookupResult+(watts-155)*wattSlope+(cadence-94)*cadenceSlope : lookupResult;
+    return surface ? PowerTable::lookup(watts,cadence) : sloped ? lookupResult+(watts-155)*wattSlope+(cadence-94)*cadenceSlope : lookupResult;
   }
-  bool hasErgSeekSupport() { return !surface || helpers.hasErgSeekSupport(ptData); }
-  int lookupWatts(int,int) { return 155; }
+  bool hasErgSeekSupport() { return !surface || PowerTable::hasErgSeekSupport(); }
+  int lookupWatts(int cadence,int position,int* reference) {
+    if(surface) return PowerTable::lookupWatts(cadence,position,reference);
+    *reference=155; return 170;
+  }
   void processPowerValue(PowerBuffer&,int,const Measurement&,bool allowed=true) { if (allowed) ++samples; }
   void setStepperMinMax() {}
   bool _save() { ++saves; assert(spinBLEServer.spinDownFlag!=1); return saveSucceeds; }
   void _manageSaveState(bool=false) { ++loads; _hasBeenLoadedThisSession=true; }
   void reset() {}
 } table;
-PowerTable* powerTable=&table;
+// Route firmware calls to the test double while retaining the production
+// temperature conversion and forward/inverse lookups for measured surfaces.
+#define powerTable (&table)
 void writeRow(int row, int position) {
   std::string rxValue(3+2*POWERTABLE_WATT_SIZE, '\0');
   const uint8_t cc_write=2, cc_success=128;
@@ -94,6 +98,17 @@ void writeRow(int row, int position) {
   /* PRODUCTION_UPLOAD */
 }
 /* PRODUCTION_ERG */
+
+void checkStatus(bool temperature) {
+  const auto before=logs.size();
+  const char* MAIN_LOG_TAG="Main";
+  /* PRODUCTION_STATUS */
+  const auto& line=logs.back();
+  assert(logs.size()==before+1);
+  const std::string prefix="W=200 C=0 H=0 G=0 R=0 P=10083->10083";
+  if(temperature) assert(line==prefix+" FT=72.0");
+  else assert(line==prefix);
+}
 
 ErgMode controller;
 bool logged(const std::string& needle) {
@@ -137,6 +152,191 @@ void trainTrustedLow(int sensitivity, int watts=100) {
 
 int main(int argc,char** argv) {
   assert(argc==2); std::string scenario=argv[1];
+  if(scenario=="source_heat") {
+    auto publish=[&](PowerSource source) {
+      clockMs+=500;
+      rtConfig->rawBrakePower.setValue(200,source);
+      rtConfig->watts.setValue(200,source);
+      controller.runERG();
+    };
+    const float ambient=table.flywheel.discCelsius();
+    for(int i=0;i<60;++i) publish(PowerSource::Bike);
+    assert(!table.flywheel.active() && table.flywheel.discCelsius()==ambient);
+    checkStatus(false);
+    const auto epoch=table.positionEpoch;
+    publish(PowerSource::Meter);
+    checkStatus(true);
+    for(int i=1;i<60;++i) publish(PowerSource::Meter);
+    assert(table.flywheel.active() && table.flywheel.discCelsius()>ambient+1);
+    assert(table.positionEpoch==epoch+1);
+    publish(PowerSource::Bike);
+    assert(!table.flywheel.active() && table.positionEpoch==epoch+2);
+    checkStatus(false);
+    publish(PowerSource::Meter);
+    clockMs+=FlywheelTemperature::HOLD_MS;
+    controller.runERG();
+    assert(!table.flywheel.active());
+    publish(PowerSource::Meter);
+    assert(table.flywheel.active());
+    spinBLEClient.connectedPM=false;
+    controller.runERG();
+    assert(!table.flywheel.active());
+    spinBLEClient.connectedPM=true;
+    publish(PowerSource::Meter);
+    rtConfig->watts.setSimulate(true);
+    controller.runERG();
+    assert(!table.flywheel.active());
+    rtConfig->watts.setSimulate(false);
+    controller.runERG();
+    assert(!table.flywheel.active());
+    motor.tablePower=true;
+    publish(PowerSource::Bike);
+    assert(table.flywheel.source==PowerSource::Table);
+    clockMs+=1000;
+    controller.runERG();
+    assert(rtConfig->watts.getValueSample().source==PowerSource::Table);
+    motor.tablePower=false;
+    controller.runERG();
+    assert(!table.flywheel.active());
+    return 0;
+  }
+  if(scenario=="table_power_intervals" || scenario=="table_power_gates" || scenario=="table_power_switch") {
+    // Reproduce the 10 s 150 -> 455 -> 150 W interval with a cadence-only
+    // sensor. The controller publishes its own smoothed inverse lookup.
+    setup(150,150);
+    userConfig->setERGSensitivity(3);
+    motor.tablePower=scenario!="table_power_switch";
+    spinBLEClient.connectedPM=!motor.tablePower;
+    table.realSlope=table.surface=true;
+    auto addRow=[](int rpm) {
+      for(int watts:{90,150,240,300}) {
+        auto& cell=table.ptData.tableRow[(rpm-MINIMUM_TABLE_CAD)/POWERTABLE_CAD_INCREMENT].tableEntry[watts/POWERTABLE_WATT_INCREMENT];
+        cell.targetPosition=std::lround((9350+watts*94.0/rpm*15.5)/TABLE_DIVISOR);
+        cell.readings=3;
+      }
+    };
+    addRow(90);
+    if(scenario!="table_power_gates") addRow(100);
+    rtConfig->setFTMSMode(17);
+    controller.runERG(); // Select the active temperature source before positioning.
+    motor.current=motor.target=table.lookup(150,94);
+    rtConfig->setTargetIncline(motor.current);
+    auto tick=[](int cadence) {
+      clockMs+=10;
+      if(cadence>=0 && clockMs%500==0) rtConfig->cad.setValue(cadence);
+      motor.target=rtConfig->getTargetIncline();
+      motor.current+=std::clamp(motor.target-motor.current,-35,35);
+      motor.stepperIsRunning=motor.current!=motor.target;
+      controller.prepareMode();
+      controller.runERG();
+    };
+    while(clockMs<10000) tick(94);
+    assert(std::abs(rtConfig->watts.getValue()-150)<=3);
+    rtConfig->setFTMSMode(5);
+    rtConfig->watts.setTarget(455);
+    if(scenario=="table_power_switch") {
+      rtConfig->watts.setValue(150,PowerSource::Meter);
+      tick(94);
+      assert(!controller.isTableSeeking() && logged("fraction 0.30"));
+      // Enabling table power during a meter correction must seek the
+      // unchanged target, but only after the first table power report.
+      motor.tablePower=true;
+      const auto partial=rtConfig->getTargetIncline();
+      tick(94);
+      assert(!controller.isTableSeeking() && rtConfig->getTargetIncline()==partial);
+      while(clockMs<10500) tick(94);
+      assert(controller.isTableSeeking() && rtConfig->getTargetIncline()==table.lookup(455,94));
+      rtConfig->watts.setTarget(445);
+      tick(94);
+      assert(controller.isTableSeeking() && rtConfig->getTargetIncline()==table.lookup(445,94));
+      // Even with a connected meter, held cadence must not authorize
+      // another move just because the table keeps publishing fresh watts.
+      while(clockMs<12020) tick(-1);
+      assert(!controller.isTableSeeking() && logged("table feedback unavailable"));
+      const auto held=rtConfig->getTargetIncline();
+      rtConfig->watts.setTarget(200);
+      tick(-1);
+      assert(!controller.isTableSeeking() && rtConfig->getTargetIncline()==held);
+      while(clockMs<12500) tick(94);
+      assert(controller.isTableSeeking() && rtConfig->getTargetIncline()==table.lookup(200,94));
+      return 0;
+    }
+    tick(94);
+    if(scenario=="table_power_gates") {
+      assert(!controller.isTableSeeking()); // One row is insufficient.
+      addRow(100);
+      rtConfig->setMaxStep(14000);
+      rtConfig->watts.setTarget(400);
+      tick(94);
+      assert(!controller.isTableSeeking()); // Outside calibrated travel.
+      rtConfig->setMaxStep(24482);
+      rtConfig->setHomed(false);
+      rtConfig->watts.setTarget(350);
+      tick(94);
+      assert(!controller.isTableSeeking());
+      return 0;
+    }
+    assert(controller.isTableSeeking());
+    assert(table.referenceWatts(455)<455); // Cold flywheel, table stored at 110 F.
+    assert(rtConfig->getTargetIncline()==table.lookup(455,94));
+    // One-second cadence samples from the first Dec 14 effort and recovery.
+    const int rpm[]={94,94,98,98,103,104,104,102,100,100,101,101,101,102,99,96,96,97,95,94,94};
+    while(clockMs<20000) {
+      tick(rpm[(clockMs+10-10000)/1000]);
+      if(clockMs==12000) assert(rtConfig->getTargetIncline()==table.lookup(455,98));
+      if(clockMs==15500) assert(std::abs(rtConfig->watts.getValue()-455)<=10);
+      if(clockMs>=15500) assert(std::abs(rtConfig->watts.getValue()-455)<=15);
+    }
+    assert(logged("followed cadence"));
+    rtConfig->watts.setTarget(150);
+    tick(101);
+    assert(controller.isTableSeeking());
+    assert(rtConfig->getTargetIncline()==table.lookup(150,101));
+    while(clockMs<30000) {
+      tick(rpm[(clockMs+10-10000)/1000]);
+      if(clockMs>=25500) assert(std::abs(rtConfig->watts.getValue()-150)<=10);
+    }
+    // Repeated successful seeks cannot manufacture independent evidence.
+    for(int i=0;i<ErgControl::TABLE_CONFIDENCE_TRUST_SCORE;++i) {
+      rtConfig->watts.setTarget(i%2 ? 150 : 240);
+      tick(94);
+      assert(controller.isTableSeeking());
+      const auto end=clockMs+8000;
+      while(clockMs<end) tick(94);
+      assert(!controller.isTableSeeking());
+    }
+    assert(!logged("now trusted") && !logged("ERG feedback wait:") && table.samples==0);
+    motor.tablePower=false;
+    spinBLEClient.connectedPM=true;
+    rtConfig->watts.setTarget(455);
+    const auto held=rtConfig->getTargetIncline();
+    tick(94);
+    assert(!controller.isTableSeeking() && rtConfig->getTargetIncline()==held);
+    rtConfig->watts.setValue(150,PowerSource::Meter);
+    tick(94);
+    assert(!controller.isTableSeeking() && logged("fraction 0.30"));
+    return 0;
+  }
+  if(scenario=="table_heat") {
+    motor.tablePower=true;
+    // Table output is 170 W, the reference estimate is 155 W, and an
+    // independent meter (when available) supplies 300 W before scaling.
+    for(unsigned t=500;t<=1200000;t+=500) {
+      clockMs=t;
+      rtConfig->cad.setValue(80);
+      if(t<=600000)rtConfig->rawBrakePower.setValue(300,PowerSource::Meter);
+      else rtConfig->rawBrakePower.setValue(500,PowerSource::Bike); // Bike estimates cannot replace the table heat proxy.
+      controller.runERG();
+      if(t==600000)assert(std::abs(table.flywheel.discCelsius()-51.4f)<0.1f);
+    }
+    const float warm=table.flywheel.discCelsius();
+    assert(warm>43 && warm<46 && rtConfig->watts.getValue()>160);
+    // Generated watts still publish while cadence is held. Only fresh real
+    // cadence or power may sustain heat.
+    for(unsigned t=1200500;t<=8400000;t+=500) {clockMs=t;controller.runERG();}
+    assert(table.flywheel.discCelsius()<22.3f);
+    return 0;
+  }
 
 
 
@@ -739,6 +939,111 @@ int main(int argc,char** argv) {
       assert(table.saves==1 && spinBLEServer.spinDownFlag==0);
     }
     writeRow(3,321); assert(spinBLEServer.spinDownFlag==1); // New upload homes again.
+  } else if(scenario=="pedal_surge" || scenario=="switched_pedal_surge") {
+    // Replay a 150 -> 310 W pedal interval on a synthetic surface. The
+    // power/cadence samples are inputs, not a model of the rider's reaction.
+    setup(150,150); userConfig->setERGSensitivity(3);
+    table.surface=table.realSlope=true;
+    for(int rpm:{85,90,95,100,105}) for(int watts:{90,150,210,270,330,390}) {
+      auto& cell=table.ptData.tableRow[(rpm-MINIMUM_TABLE_CAD)/POWERTABLE_CAD_INCREMENT].tableEntry[watts/POWERTABLE_WATT_INCREMENT];
+      cell.targetPosition=(9400+18*watts-80*(rpm-90))/TABLE_DIVISOR;
+      cell.readings=3;
+    }
+    auto sample=[](int ms,int watts,int rpm,bool arrive=true) {
+      clockMs=40000+ms;
+      if(watts>=0) {
+        rtConfig->cad.setValue(rpm);
+        if(!motor.tablePower) {
+          rtConfig->watts.setValue(watts,PowerSource::Meter);
+          rtConfig->rawBrakePower.setValue(watts,PowerSource::Meter);
+        }
+      }
+      controller.prepareMode();
+      step(clockMs,watts,arrive,false);
+      return static_cast<int>(rtConfig->getTargetIncline());
+    };
+    motor.tablePower=scenario=="switched_pedal_surge";
+    rtConfig->setFTMSMode(17);
+    for(int t=-38000;t<-31000;t+=1000) sample(t,150,90);
+    if(motor.tablePower) assert(rtConfig->watts.getValueSample().source==PowerSource::Table);
+    motor.tablePower=false;
+    rtConfig->setFTMSMode(5);
+    motor.current=motor.target=table.lookup(150,90);
+    for(int t=-31000;t<-2000;t+=1000) sample(t,150,90);
+    assert(logged("now trusted"));
+    sample(-1300,151,89); sample(-268,127,90);
+    rtConfig->watts.setTarget(310);
+    const int seek=sample(0,-1,90);
+    assert(controller.isTableSeeking() && abs(seek-table.lookup(310,90))<=10);
+    assert(sample(760,145,89,false)==seek);
+    assert(sample(1293,-1,89)==seek && sample(1795,174,89)==seek);
+    const int brake=sample(2835,303,89); // +124 W/s, only 7 W below target
+    assert(logged("power trend crossed target") && !controller.isTableSeeking());
+    assert(brake<seek && seek-brake<=32);
+    const int first=sample(3878,367,92);
+    const int second=sample(4917,402,98);
+    const int last=sample(5959,311,105);
+    assert(first<brake && second<first && last<second);
+    assert(second>=table.lookup(290,98)-10 && last>=table.lookup(290,105)-10);
+    assert(last<=table.lookup(330,105)+10);
+  } else if(scenario.find("rapid_seek_")==0) {
+    const bool drop=scenario=="rapid_seek_drop";
+    const bool safety=scenario=="rapid_seek_safety";
+    const int offset=scenario=="rapid_seek_offset"?100:0;
+    const int start=drop?310:150, target=drop?150:310, direction=drop?-1:1;
+    trainTrustedLow(5,start);
+    rtConfig->setTargetIncline(motor.current+offset);
+    rtConfig->watts.setTarget(target); step(27000,start);
+    const int seek=rtConfig->getTargetIncline();
+    assert(seek==table.lookup(target,85)+offset);
+    const int edge=table.lookup(target-direction*ERG_MODE_PID_WINDOW,85)+offset;
+    step(28000,start+40*direction);
+    assert(controller.isTableSeeking());
+    step(29000,safety?354:target);
+    assert(!controller.isTableSeeking());
+    if(safety) {
+      // A genuine 44 W overshoot exits immediately, even on a +164 W/s rise.
+      assert(logged("power exceeded high-side safety limit"));
+      assert(rtConfig->getTargetIncline()==seek-220);
+    } else {
+      assert(rtConfig->getTargetIncline()==seek); // No residual to amplify.
+    }
+    if(scenario=="rapid_seek_cadence") {
+      rtConfig->cad.setValue(92); step(30000,325);
+      // The cadence surge is real and already accompanied by excess power.
+      // Follow six of seven RPM at 30 steps/RPM plus the 15 W correction.
+      assert(logged("applied +6rpm") && rtConfig->getTargetIncline()==seek-248);
+      return 0;
+    }
+    if(scenario=="rapid_seek_worsening") {
+      step(30000,380); assert(rtConfig->getTargetIncline()==edge);
+      step(31000,405); // Two severe, worsening misses beat the position limit.
+      assert(rtConfig->getTargetIncline()==edge-594); // 95 measured W, not 120 projected.
+      return 0;
+    }
+    step(30000,target+54*direction);
+    assert(rtConfig->getTargetIncline()==edge);
+    if(scenario=="rapid_seek_offset") {
+      motor.current=edge-50; // Already below the limit. Never force a reversal.
+      step(31000,352,false);
+      assert(rtConfig->getTargetIncline()==motor.current);
+      return 0;
+    }
+    if(scenario=="rapid_seek_invalid") {
+      table.surface=false; table.lookupResult=RETURN_ERROR;
+      step(31000,352);
+      assert(rtConfig->getTargetIncline()<edge); // Unusable lookup leaves PID in control.
+      return 0;
+    }
+    step(31000,target+42*direction);
+    assert(rtConfig->getTargetIncline()==edge); // No cumulative retreat.
+    if(scenario=="rapid_seek_timeout") {
+      step(32000,364); assert(rtConfig->getTargetIncline()==edge);
+      step(33000,376); // Five seconds from arrival, even with a rising signal.
+    } else {
+      step(32000,target+42*direction); // Sustained, level miss beats the table.
+    }
+    assert((rtConfig->getTargetIncline()-edge)*direction<0);
   } else if(scenario.find("seek_guard_")==0) {
     const bool untrusted=scenario.find("untrusted")!=std::string::npos;
     const bool decreasing=scenario.find("decreasing")!=std::string::npos;
@@ -1880,6 +2185,15 @@ int main(int argc,char** argv) {
 
 
 class TestErgFeedback(unittest.TestCase):
+    def test_table_power_seeks(self):
+        for scenario in ("table_power_intervals", "table_power_gates", "table_power_switch"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.exe), scenario], check=True)
+
+    def test_table_power_heat_sources(self):
+        subprocess.run([str(self.exe), "table_heat"], check=True)
+        subprocess.run([str(self.exe), "source_heat"], check=True)
+
     @classmethod
     def setUpClass(cls):
         compiler = shutil.which("g++")
@@ -1895,7 +2209,11 @@ class TestErgFeedback(unittest.TestCase):
         custom = (ROOT / "src/BLE_Custom_Characteristic.cpp").read_text(encoding="utf-8")
         custom = custom.split("case BLE_powerTableData:  // 0x27", 1)[1].split("case BLE_simulatedTargetWatts:", 1)[0]
         custom = custom[custom.index("if (rxValue[0] == cc_write)"):custom.rindex("break;")]
-        cpp.write_text(HARNESS.replace("/* PRODUCTION_ERG */", source).replace("/* PRODUCTION_UPLOAD */", custom), encoding="utf-8")
+        main = (ROOT / "src/Main.cpp").read_text(encoding="utf-8")
+        start = main.index("const bool showTemperature")
+        status = main[start:main.index("if (stepper && ss2k->stepperIsRunning)", start)]
+        cpp.write_text(HARNESS.replace("/* PRODUCTION_ERG */", source).replace("/* PRODUCTION_UPLOAD */", custom)
+                       .replace("/* PRODUCTION_STATUS */", status), encoding="utf-8")
         cls.exe = folder / "erg.exe"
         endian = folder / "endian.o"
         subprocess.run([compiler, "-x", "c", "-I" + str(ROOT / "lib/ArduinoCompat/include"), "-c",
@@ -1994,6 +2312,13 @@ class TestErgFeedback(unittest.TestCase):
     def test_high_prediction_and_low_recovery_bounds(self):
         for scenario in ("bounded_predictive_braking", "bounded_predictive_recovery", "ordinary_low_predictive_recovery",
                          "ordinary_low_spike", "low_request_after_high_recovery", "mode_restart_low_request"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.exe), scenario], check=True)
+
+    def test_rapid_table_seek_braking(self):
+        for scenario in ("pedal_surge", "switched_pedal_surge", "rapid_seek_rise", "rapid_seek_drop",
+                         "rapid_seek_safety", "rapid_seek_worsening", "rapid_seek_timeout", "rapid_seek_offset", "rapid_seek_invalid",
+                         "rapid_seek_cadence"):
             with self.subTest(scenario=scenario):
                 subprocess.run([str(self.exe), scenario], check=True)
 

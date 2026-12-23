@@ -55,6 +55,7 @@ void userParameters::setDefaults() {
   stepperPower          = DEFAULT_STEPPER_POWER;
   stepperSpeed          = DEFAULT_STEPPER_SPEED;
   inclineMultiplier     = INCLINE_MULTIPLIER;
+  roomTemperatureF      = DEFAULT_ROOM_TEMPERATURE_F;
   powerCorrectionFactor = 1.0;
   ERGSensitivity        = ERG_SENSITIVITY;
   ssid                  = DEVICE_NAME;
@@ -97,6 +98,7 @@ String userParameters::returnJSON() {
   doc["stepperSpeed"]          = stepperSpeed;
   doc["stealthChop"]           = stealthChop;
   doc["inclineMultiplier"]     = inclineMultiplier;
+  doc["roomTemperatureF"]      = roomTemperatureF;
   doc["powerCorrectionFactor"] = powerCorrectionFactor;
   doc["ERGSensitivity"]        = ERGSensitivity;
   doc["ssid"]                  = ssid;
@@ -157,6 +159,7 @@ void userParameters::saveToLittleFS() {
   doc["stepperSpeed"]          = stepperSpeed;
   doc["stealthChop"]           = stealthChop;
   doc["inclineMultiplier"]     = inclineMultiplier;
+  doc["roomTemperatureF"]      = roomTemperatureF;
   doc["powerCorrectionFactor"] = powerCorrectionFactor;
   doc["ERGSensitivity"]        = ERGSensitivity;
   doc["ssid"]                  = ssid;
@@ -221,6 +224,7 @@ JsonDocument doc;
   setStepperPower(doc["stepperPower"]);
   setStealthChop(doc["stealthChop"]);
   setInclineMultiplier(doc["inclineMultiplier"]);
+  if (doc["roomTemperatureF"].is<int>()) setRoomTemperatureF(doc["roomTemperatureF"].as<int>());
   setSsid(doc["ssid"]);
   setPassword(doc["password"]);
   setConnectedPowerMeter(doc["connectedPowerMeter"]);

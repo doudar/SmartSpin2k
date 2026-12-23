@@ -153,7 +153,7 @@ class SpinBLEAdvertisedDevice {
   bool isHRM           = false;
   bool isPM            = false;
   bool isCSC           = false;
-  bool isCT            = false;
+  bool standalonePowerMeter = false;
   bool isRemote        = false;
   bool isGrupetto      = false;
   bool doConnect       = false;

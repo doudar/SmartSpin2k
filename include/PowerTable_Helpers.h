@@ -12,6 +12,7 @@
 #define PTDATA_LOG_TAG "PTData"
 
 #define RETURN_ERROR               INT32_MIN
+constexpr int MAX_ESTIMATED_POWER_WATTS = 4000;
 
 class PowerTableSlopeStatus {
  public:
@@ -38,7 +39,7 @@ class PowerTableSlopeStatus {
 class PowerEntry {
  public:
   int watts;
-  int resistance;
+  int liveWatts;
   float targetPosition;
   int cad;
   int readings;
@@ -48,7 +49,7 @@ class PowerEntry {
     this->targetPosition = 0;
     this->cad            = 0;
     this->readings       = 0;
-    this->resistance     = 0;
+    this->liveWatts      = 0;
   }
 };
 
@@ -70,7 +71,7 @@ class PowerBuffer {
   bool seenReport = false, stable = false;
   int32_t minimumPosition = 0, maximumPosition = 0;
   int minimumCadence = 0, maximumCadence = 0;
-  void set(int i, int watts, int cadence, int32_t position);
+  void set(int i, int liveWatts, int referenceWatts, int cadence, int32_t position);
   void clearSamples();
   void reset();
   int getReadings();
@@ -81,6 +82,7 @@ class TableEntry {
  public:
   int16_t targetPosition;
   int8_t readings;
+  PowerSource learnedFrom = PowerSource::None;  // Runtime only. Imported/saved rows have no source tag.
   // Runtime-only fitted estimate. The file and BLE formats still contain only
   // targetPosition/readings. Keep fractions through averaging and projection.
   float learningPosition    = 0;
@@ -120,5 +122,5 @@ class PTHelpers {
   int getTotalReadings(const PTData& ptData);
   ptIndex calculateIndex(int watts, int cad);
   bool cadenceIsWithinTable(int cad);
-  uint16_t enterData(PTData& ptData, ptIndex index, float pos);
+  uint16_t enterData(PTData& ptData, ptIndex index, float pos, PowerSource source = PowerSource::None);
 };

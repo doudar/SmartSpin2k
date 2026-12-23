@@ -1102,6 +1102,7 @@ void SpinBLEAdvertisedDevice::set(const NimBLEAdvertisedDevice* device, int id, 
   this->connectedClientID = id;
   this->serviceUUID       = BLEUUID(inServiceUUID);
   this->charUUID          = BLEUUID(inCharUUID);
+  standalonePowerMeter    = false;
 
   // Create the queue if it doesn't exist
   if (this->dataBufferQueue == nullptr) {
@@ -1122,7 +1123,9 @@ void SpinBLEAdvertisedDevice::set(const NimBLEAdvertisedDevice* device, int id, 
       const bool hrmNameMatch   = bleDeviceIdentifierEquals(adevName.c_str(), cfgHRM);
       const bool hrmAddrMatch   = bleDeviceIdentifierEquals(addrStr.c_str(), cfgHRM);
 
-      // Get all services
+      // A bike can expose both CPS and FTMS, in either discovery order.
+      bool hasCyclingPower = false;
+      bool hasBikeService = uniqueName.rfind("IC Bike", 0) == 0;
       const std::vector<NimBLERemoteService*>& services = pClient->getServices(true);
       for (auto& pService : services) {
         BLEUUID serviceUUID = pService->getUUID();
@@ -1141,6 +1144,10 @@ void SpinBLEAdvertisedDevice::set(const NimBLEAdvertisedDevice* device, int id, 
         } else if (serviceUUID == CYCLINGPOWERSERVICE_UUID || serviceUUID == FITNESSMACHINESERVICE_UUID ||
                    (serviceUUID == FLYWHEEL_UART_SERVICE_UUID && this->uniqueName.find("Flywheel") != std::string::npos) || serviceUUID == ECHELON_DEVICE_UUID ||
                    serviceUUID == CHRONO_SERVICE_UUID || serviceUUID == PELOTON_DATA_UUID) {
+          if (serviceUUID == CYCLINGPOWERSERVICE_UUID)
+            hasCyclingPower = true;
+          else
+            hasBikeService = true;
           this->isPM                = true;
           spinBLEClient.connectedPM = true;
           SS2K_LOG(BLE_CLIENT_LOG_TAG, "Registered PM on Connect");
@@ -1150,6 +1157,7 @@ void SpinBLEAdvertisedDevice::set(const NimBLEAdvertisedDevice* device, int id, 
           SS2K_LOG(BLE_CLIENT_LOG_TAG, "Registered Remote on Connect");
         }
       }
+      standalonePowerMeter = hasCyclingPower && !hasBikeService;
     } else {
       SS2K_LOG(BLE_CLIENT_LOG_TAG, "No pClient in Set()");
     }
@@ -1182,7 +1190,7 @@ void SpinBLEAdvertisedDevice::clearState(bool resetAdvertisedDevice) {
   isHRM              = false;
   isPM               = false;
   isCSC              = false;
-  isCT               = false;
+  standalonePowerMeter = false;
   isRemote           = false;
   isGrupetto         = false;
   doConnect          = false;

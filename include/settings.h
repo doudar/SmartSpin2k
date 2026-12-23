@@ -32,6 +32,10 @@ const char* const DEFAULT_PASSWORD = "password";
 // Maximum value for power correction factor user setting
 #define MAX_PCF 2.5f
 
+constexpr int DEFAULT_ROOM_TEMPERATURE_F = 72;
+constexpr int MIN_ROOM_TEMPERATURE_F = 32;
+constexpr int MAX_ROOM_TEMPERATURE_F = 110;
+
 // Default Stepper Power.
 // Stepper peak current in ma. This is hardware restricted to a maximum of 2000ma on the TMC2225. RMS current is less.
 #define DEFAULT_STEPPER_POWER 900

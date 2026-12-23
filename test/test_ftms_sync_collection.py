@@ -50,6 +50,26 @@ struct Motor {
   int getTargetPosition() { return target; }
 } motor;
 Motor* ss2k = &motor;
+namespace rtc {
+#define RTC_NOINIT_ATTR
+constexpr char MAIN_LOG_TAG[]="Main";
+enum Reset { ESP_RST_POWERON, ESP_RST_BROWNOUT, ESP_RST_PWR_GLITCH, ESP_RST_UNKNOWN, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_TASK_WDT } reason;
+Reset esp_reset_reason() { return reason; }
+uint64_t timeUs;
+uint64_t esp_rtc_get_time_us() { return timeUs; }
+uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t* bytes, uint32_t length) {
+  crc=~crc;
+  while(length--) {
+    crc^=*bytes++;
+    for(int bit=0;bit<8;++bit) crc=(crc>>1)^((crc&1)?0xedb88320u:0);
+  }
+  return ~crc;
+}
+struct { bool resetDefaultsFlag=false; } device;
+auto* ss2k=&device;
+PowerTable* powerTable;
+/* RTC_PRODUCTION */
+}
 uint16_t notified = 0;
 struct BLE_ss2kCustomCharacteristic { static void notify(int, int row) { notified |= 1u << row; } };
 int commits = 0;
@@ -85,12 +105,175 @@ void monotonic(const PTData& table) {
 }
 int main(int argc, char** argv) {
   std::string scenario=argv[1]; PowerTable table; PowerBuffer buffer;
+  if(scenario=="thermal_learning" || scenario=="thermal_lookup" || scenario=="room_temperature")
+    table.flywheel.source=PowerSource::Meter;
   auto feed=[&](bool publish=true, int watts=210, int cadence=80, bool allowed=true) {
     clockMs+=1000;
-    if(publish) rtConfig->watts.setValue(watts);
+    if(publish) rtConfig->watts.setValue(std::lround(watts * table.flywheel.powerFactor()));
     table.processPowerValue(buffer,cadence,rtConfig->watts,allowed);
   };
-  if(scenario.rfind("gate_",0)==0) {
+  if(scenario=="thermal_learning") {
+    // Equivalent observed loads at 72 F and after an hour at 200 W map
+    // to the same 210 W reference bin. These inputs are independent fixtures.
+    auto collect = [&](int live) {
+      for(int i=0;i<POWER_SAMPLES+2;++i) {
+        clockMs+=1000;
+        rtConfig->watts.setValue(live,PowerSource::Meter);
+        table.processPowerValue(buffer,80,rtConfig->watts);
+      }
+    };
+    collect(229);
+    auto& cell=table.ptData.tableRow[4].tableEntry[7];
+    assert(cell.targetPosition==1500 && cell.readings>0);
+    const int before=cell.readings;
+    for(int i=0;i<=3600;++i) {
+      clockMs+=1000;
+      table.flywheel.update(clockMs,clockMs,200);
+    }
+    assert(std::abs(table.flywheel.discCelsius()-51.6135f)<0.005f);
+    collect(203);
+    assert(cell.targetPosition==1500 && cell.readings>before);
+    assert(rtConfig->watts.getValue()==203);
+  } else if(scenario=="thermal_lookup") {
+    for(int row=0;row<POWERTABLE_CAD_SIZE;++row) {
+      const int cadence=MINIMUM_TABLE_CAD+row*POWERTABLE_CAD_INCREMENT;
+      for(int col=0;col<=12;++col) seed(table,row,col,col*POWERTABLE_WATT_INCREMENT*80/cadence);
+    }
+    const int position=table.ptHelpers.lookup(210,80,table.ptData);
+    int reference=0;
+    for(int live:{229,203}) {
+      assert(table.lookup(live,80)==position);
+      assert(std::abs(table.lookupWatts(80,position,&reference)-live)<=1 && reference==210);
+      double rawSlope=0, liveSlope=0;
+      assert(table.ptHelpers.lookupErgSlope(210,80,rawSlope,table.ptData));
+      assert(table.lookupErgSlope(live,80,liveSlope));
+      assert(std::abs(liveSlope*live/210-rawSlope)<0.03);
+      assert(table.lookupWatts(0,position)==0 && table.lookup(-1,80)==RETURN_ERROR);
+      if(live==229) {
+        for(int i=0;i<=3600;++i) table.flywheel.update(i*1000u,i*1000u,200);
+      }
+    }
+    // The same stored row must be temperature-independent for bike-reported power.
+    table.flywheel.source=PowerSource::Bike;
+    assert(table.referenceWatts(210)==210 && table.lookup(210,80)==position);
+    assert(table.lookupWatts(80,position)==210);
+    double rawSlope=0, liveSlope=0;
+    assert(table.ptHelpers.lookupErgSlope(210,80,rawSlope,table.ptData));
+    assert(table.lookupErgSlope(210,80,liveSlope) && liveSlope==rawSlope);
+    table.flywheel.source=PowerSource::Table;
+    assert(std::abs(table.lookupWatts(80,position)-203)<=1);
+  } else if(scenario=="source_switch") {
+    for(int i=0;i<POWER_SAMPLES+1;++i) feed();
+    assert(buffer.getReadings()==POWER_SAMPLES-1);
+    // Serial feedback can change the source after ERG has snapshotted it.
+    clockMs+=1000;
+    rtConfig->watts.setValue(210,PowerSource::Bike);
+    table.processPowerValue(buffer,80,rtConfig->watts);
+    assert(!buffer.stable && !buffer.getReadings() && !commits);
+    table.flywheel.source=PowerSource::Bike;
+    for(int i=0;i<POWER_SAMPLES+2;++i) {
+      clockMs+=1000;
+      rtConfig->watts.setValue(210,PowerSource::Bike);
+      table.processPowerValue(buffer,80,rtConfig->watts);
+    }
+    auto& cell=table.ptData.tableRow[4].tableEntry[7];
+    assert(commits==1 && cell.targetPosition==1500 && cell.learnedFrom==PowerSource::Bike);
+    table.flywheel.source=PowerSource::Meter;
+    ++table.positionEpoch;
+    observe(table,210,80,1600);
+    assert(cell.targetPosition==1600 && cell.readings==2 && cell.learnedFrom==PowerSource::Meter);
+    observe(table,210,80,1630);
+    assert(cell.targetPosition==1610 && cell.readings==3);
+  } else if(scenario=="thermal_gap") {
+    FlywheelTemperature model;
+    const uint32_t start=UINT32_MAX-1000;
+    model.update(start,start,200);
+    for(unsigned t=100;t<=3000;t+=100) model.update(start+t,start,200);
+    assert(std::abs(model.discCelsius()-22.51954f)<0.001f);
+    const float hot=model.discCelsius();
+    model.update(start+4000,start,200);
+    assert(model.discCelsius()<hot);
+    model.update(start+86400000,start,200);
+    assert(std::abs(model.discCelsius()-22.2222f)<0.001f);
+  } else if(scenario=="thermal_reboot") {
+    rtc::powerTable=&table;
+    auto& model=table.flywheel;
+    model.source=PowerSource::Meter;
+    for(clockMs=0;clockMs<=600000;clockMs+=1000) model.update(clockMs,clockMs,250);
+    // Save between reports. The live model must remain untouched and the
+    // retained copy must include the final second of power.
+    const float warm=model.discCelsius();
+    rtc::timeUs=9876543210123ULL;
+    rtc::retained.inhibitLedOnBoot=1;
+    rtc::saveFlywheelHeat();
+    assert(rtc::retained.inhibitLedOnBoot==1);
+    const auto saved=rtc::retained;
+    rtc::retained.inhibitLedOnBoot=0;
+    assert(model.discCelsius()==warm);
+    auto continuous=model;
+    continuous.update(clockMs,clockMs,0);
+    const uint32_t stoppedAt=clockMs;
+    for(auto reset:{rtc::ESP_RST_SW,rtc::ESP_RST_PANIC,rtc::ESP_RST_TASK_WDT}) {
+      rtc::reason=reset;
+      for(uint32_t rest:{0u,5000u,300000u,1800000u}) {
+        model={};
+        clockMs=350;
+        rtc::timeUs=saved.heat.rtcUs+rest*1000ULL;
+        rtc::restoreFlywheelHeat();
+        assert(rtc::retained.inhibitLedOnBoot==0);
+        auto expected=continuous;
+        expected.update(stoppedAt+rest,stoppedAt,0);
+        assert(!model.active() && std::abs(model.discCelsius()-expected.discCelsius())<0.001f);
+        // Rebase millis(), discard the old power hold, and keep both modes
+        // across a second reboot followed by a new ride.
+        model.update(clockMs+2000,clockMs+2000,0);
+        clockMs+=2000;
+        rtc::timeUs+=2000000;
+        rtc::saveFlywheelHeat();
+        model={};
+        clockMs=42;
+        rtc::timeUs+=60000000;
+        rtc::restoreFlywheelHeat();
+        expected.update(stoppedAt+rest+62000,stoppedAt,0);
+        assert(std::abs(model.discCelsius()-expected.discCelsius())<0.001f);
+        model.update(clockMs,clockMs,200);
+        model.update(clockMs+1000,clockMs+1000,200);
+        expected.update(stoppedAt+rest+62000,stoppedAt+rest+62000,200);
+        expected.update(stoppedAt+rest+63000,stoppedAt+rest+63000,200);
+        assert(std::abs(model.discCelsius()-expected.discCelsius())<0.001f);
+        rtc::retained=saved;
+        rtc::retained.inhibitLedOnBoot=0;
+      }
+    }
+    auto reject=[&]() {
+      model={};
+      rtc::restoreFlywheelHeat();
+      assert(!rtc::retained.flywheelFormat && model.discCelsius()==FlywheelTemperature{}.discCelsius());
+      rtc::retained=saved;
+    };
+    rtc::timeUs=saved.heat.rtcUs+1000000;
+    for(auto reset:{rtc::ESP_RST_POWERON,rtc::ESP_RST_BROWNOUT,rtc::ESP_RST_PWR_GLITCH,rtc::ESP_RST_UNKNOWN}) {
+      rtc::reason=reset;
+      reject();
+    }
+    rtc::reason=rtc::ESP_RST_SW;
+    rtc::device.resetDefaultsFlag=true; reject(); rtc::device.resetDefaultsFlag=false;
+    rtc::retained.flywheelFormat^=1; reject();
+    rtc::retained.heat.fastRise+=1; reject();
+    rtc::retained.heat.slowRise=NAN;
+    rtc::retained.crc=rtc::flywheelCrc(); reject();
+    rtc::timeUs=saved.heat.rtcUs-1; reject();
+    rtc::timeUs=saved.heat.rtcUs+14400000000ULL; reject();
+  } else if(scenario=="room_temperature") {
+    assert(table.referenceWatts(210)<210);
+    assert(userConfig->setRoomTemperatureF(110));
+    assert(table.referenceWatts(210)==210);
+    for(unsigned t=0;t<=600000;t+=1000) table.flywheel.update(t,t,200);
+    const float warm=table.flywheel.discCelsius(userConfig->getRoomTemperatureF());
+    assert(table.referenceWatts(210)>210);
+    assert(userConfig->setRoomTemperatureF(65));
+    assert(std::abs(warm-table.flywheel.discCelsius(userConfig->getRoomTemperatureF())-25)<0.001f);
+  } else if(scenario.rfind("gate_",0)==0) {
     const bool pending=scenario.find("_pending_")!=std::string::npos;
     const bool rejected=scenario.find("_reject")!=std::string::npos;
     const bool extreme=scenario.find("_extreme")!=std::string::npos;
@@ -243,6 +426,8 @@ class TestPowerTableLearning(unittest.TestCase):
 
     def run_scenarios(self, scenarios, position_span=None):
         source = (ROOT / "src/Power_Table.cpp").read_text(encoding="utf-8")
+        main = (ROOT / "src/Main.cpp").read_text(encoding="utf-8")
+        rtc = main[main.index("constexpr uint16_t FLYWHEEL_FORMAT"):main.index("#ifdef SERIAL_CUSTOM_CHARACTERISTIC")]
         production = "\n".join(function(source, signature) for signature in (
             "void PowerBuffer::set(", "void PowerBuffer::clearSamples(", "void PowerBuffer::reset(",
             "int PowerBuffer::getReadings(", "void PowerTable::processPowerValue(", "void PowerTable::newEntry("))
@@ -265,7 +450,7 @@ class TestPowerTableLearning(unittest.TestCase):
                 settings.write_text(configured, encoding="utf-8")
             cpp = folder / "learning.cpp"
             exe = folder / "learning.exe"
-            cpp.write_text(HARNESS.replace("/* PRODUCTION */", production), encoding="utf-8")
+            cpp.write_text(HARNESS.replace("/* PRODUCTION */", production).replace("/* RTC_PRODUCTION */", rtc), encoding="utf-8")
             subprocess.run([compiler, "-std=c++17", "-Werror=format", "-DPLATFORMIO_ENV_NATIVE", "-I"+str(folder),
                             "-I"+str(headers), "-I"+str(ROOT / "lib/SS2K/include"),
                             "-I"+str(ROOT / "lib/ArduinoCompat/include"), str(cpp),
@@ -278,7 +463,8 @@ class TestPowerTableLearning(unittest.TestCase):
         self.run_scenarios(("duplicates", "fresh_equal", "wrap", "motion", "pending_motion", "cadence", "power_spike",
                              "gap", "stop", "blocked", "ftms", "epoch", "simulated", "poll_700ms", "small_moves", "cumulative_small_moves", "burst", "up", "down", "fraction",
                              "interior", "edge", "power_neighbor", "outlier", "grid", "grid_cadence", "bootstrap", "bootstrap_exact",
-                             "anchor_epoch", "import", "random_surface", "notify_neighbors") + self.GATE_SCENARIOS)
+                             "anchor_epoch", "import", "random_surface", "notify_neighbors",
+                             "thermal_learning", "thermal_lookup", "thermal_gap", "thermal_reboot", "room_temperature", "source_switch") + self.GATE_SCENARIOS)
 
     def test_configured_position_gate_diagnostics(self):
         self.run_scenarios(self.GATE_SCENARIOS, position_span=137)

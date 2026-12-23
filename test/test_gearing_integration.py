@@ -111,7 +111,7 @@ struct BLE_ss2kCustomCharacteristic { static void notify(int) {} };
 constexpr int BLE_shifterPosition = 6;
 constexpr int LOG_INTERVAL = 1000;
 struct Client {
-  struct Device { std::string uniqueName; uint32_t lastDataUpdateTime = 0; bool isGrupetto = false; };
+  struct Device { std::string uniqueName; uint32_t lastDataUpdateTime = 0; bool isGrupetto = false, standalonePowerMeter = false; };
   Device myBLEDevices[NUM_BLE_DEVICES];
   bool connectedHRM = false, connectedCD = false, connectedPM = false, connectedSpeed = false;
   int32_t forwardedTarget = 0;
@@ -193,6 +193,8 @@ template<class IO> struct Search {
 // Use the production parser with an explicit clock; fake only factory routing
 // and BLE feedback so the serial -> collector -> motor path stays real.
 struct BleFeedback : PelotonData {
+  bool hasPower() override { return true; }
+  int getPower() override { return 200; }
   bool hasResistance() override { return true; }
   int getResistance() override { return 63; }
 };
@@ -208,15 +210,16 @@ struct Factory {
   }
 } sensorDataFactory;
 /* FIRMWARE */
-void wireResistance(int level) {
+void wirePacket(uint8_t type, int level) {
   const std::string digits = std::to_string(level);
-  std::vector<uint8_t> packet{PELOTON_HEADER, PELOTON_RES_ID, static_cast<uint8_t>(digits.size())};
+  std::vector<uint8_t> packet{PELOTON_HEADER, type, static_cast<uint8_t>(digits.size())};
   packet.insert(packet.end(), digits.rbegin(), digits.rend());
   uint8_t checksum = 0;
   for (auto byte : packet) checksum += byte;
   packet.push_back(checksum);
   collectAndSet(PELOTON_DATA_UUID, PELOTON_DATA_UUID, "Peloton", packet.data(), packet.size());
 }
+void wireResistance(int level) { wirePacket(PELOTON_RES_ID, level); }
 void initializeStartupPosition() {
   /* STARTUP POSITION */
 }
@@ -255,6 +258,28 @@ void assertGear(int gear) {
   assert(controller.getLastShifterPosition() == gear);
 }
 int main() {
+  reset();
+  auto& sensor = spinBLEClient.myBLEDevices[0];
+  sensor.uniqueName = "Pedals";
+  sensor.standalonePowerMeter = true;
+  collectAndSet(CYCLINGPOWERMEASUREMENT_UUID, CYCLINGPOWERSERVICE_UUID, "Pedals", nullptr, 0);
+  assert(runtime.watts.getValueSample().source == PowerSource::Meter);
+  config.setConnectedPowerMeter("Pedals");
+  wirePacket(PELOTON_POW_ID, 1500);
+  clockMs += 1000;
+  wireResistance(50);
+  assert(runtime.watts.getValueSample().source == PowerSource::Meter);
+  config.setConnectedPowerMeter(NONE);
+  wirePacket(PELOTON_POW_ID, 1500);
+  clockMs += 1000;
+  wireResistance(50);
+  assert(runtime.watts.getValue() == 150 && runtime.watts.getValueSample().source == PowerSource::Bike);
+  clockMs = 1;
+  sensor.standalonePowerMeter = false;
+  collectAndSet(CYCLINGPOWERMEASUREMENT_UUID, CYCLINGPOWERSERVICE_UUID, "Pedals", nullptr, 0);
+  assert(runtime.watts.getValueSample().source == PowerSource::Bike);
+  collectAndSet(FITNESSMACHINEINDOORBIKEDATA_UUID, FITNESSMACHINESERVICE_UUID, "IC Bike", nullptr, 0);
+  assert(runtime.watts.getValueSample().source == PowerSource::Bike);
   // Wired resistance must survive collector filtering even with an external
   // power meter, while unrelated BLE resistance remains ignored.
   for (const char* meter : {NONE, ANY, "External power meter"}) {
