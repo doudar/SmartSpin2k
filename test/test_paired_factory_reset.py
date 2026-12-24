@@ -49,6 +49,7 @@ bool up=false, down=false;
 int digitalRead(int pin) { return !(pin==1 ? up : down); }
 void digitalWrite(int, int) {}
 void delay(int) {}
+namespace EventLog { bool fail=false; int resets=0; bool reset() { ++resets; return !fail; } }
 namespace PairedSettings {
   std::recursive_mutex mutex;
   std::vector<int> peers = {1,2};
@@ -91,7 +92,10 @@ int main() {
     assert(PairedSettings::peers==std::vector<int>({0,0})); // existing sessions invalid before erasure
     controller={}; controller.resetDefaultsFlag=PairedSettings::resetPending(); // interrupted boot recovers the reset
     assert(controller.resetDefaultsFlag);
-    LittleFS.failFormat=false; controller.applyFactoryReset();
+    assert(EventLog::resets==0);
+    // A log that cannot be written must not hold up the reset.
+    LittleFS.failFormat=false; EventLog::fail=shifters; controller.applyFactoryReset();
+    assert(EventLog::resets==1); EventLog::resets=0;
     assert(controller.rebootFlag && !controller.resetDefaultsFlag && !PairedSettings::resetPending());
     assert(PairedSettings::keys.empty() && !power.learned && !wifiCredentials);
     userParameters restored; restored.loadFromLittleFS();

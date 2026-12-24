@@ -42,6 +42,8 @@ Open SS2kConfigApp and connect to the trainer. For a new or factory-reset traine
 
 The saved pairing works over Bluetooth and over DirCon on the same WiFi network. It survives reboots and firmware updates. The trainer remembers eight companion apps. Pairing a ninth replaces the app that has gone the longest without connecting. To use that app again, pair it with the shifters. To remove one pairing manually, connect with that app and choose **Forget**. A factory reset clears all pairings and settings. Workout apps can still use standard trainer services such as FTMS without pairing with SS2kConfigApp.
 
+The trainer keeps a log of at least the latest 16 events: pairings added or removed, failed unlocks, changes to WiFi, saved sensors or UDP logging, firmware installs and factory resets. Repeated failed unlocks are grouped. The log holds no names, addresses or ride data, and a factory reset clears it and starts a new one. It stays on the trainer and can only be read over USB with `scripts/read_event_log.py`.
+
 ## Features
 
 SmartSpin2k offers a number of features, including:

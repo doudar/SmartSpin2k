@@ -47,10 +47,16 @@ struct String {
   unsigned length() const { return s.size(); }
   const char* c_str() const { return s.c_str(); }
 };
+int settingChanges = 0;
+namespace EventLog {
+enum Setting { WiFi = 1 };
+void settingChanged(Setting setting) { assert(setting == WiFi); ++settingChanges; }
+}
 struct FakeConfig {
   std::string password = "";
   void setPassword(String value) { password = value.s; }
   const char* getPassword() { return password.c_str(); }
+  bool passwordMatches(const String& value) { return password == value.s; }
 };
 FakeConfig fakeConfig;
 FakeConfig* userConfig = &fakeConfig;
@@ -102,9 +108,14 @@ int main() {
   assert(same(reply, {0x80, 0x13}));  // The write response does not echo the password.
   assert(userConfig->password == "new-pass");
 
+  assert(settingChanges == 1);
+
+  // Clearing keeps the stored password, and saving the same one again is not a change.
   reply = run(req(cc_write, BLE_password));
   assert(same(reply, {0x80, 0x13}));
   assert(userConfig->password == "new-pass");
+  run(req(cc_write, BLE_password, "new-pass"));
+  assert(settingChanges == 1);
 
   reply = run(req(cc_read, BLE_capabilities));
   assert(same(reply, {0x80, 0x36, 0x01, 0x1f, 0x00, 0x00, 0x00}));

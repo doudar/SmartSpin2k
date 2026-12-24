@@ -6,6 +6,7 @@
  */
 
 #include "SettingsUpdate.h"
+#include "EventLog.h"
 
 #include <algorithm>
 #include <cstring>
@@ -86,7 +87,10 @@ bool finish() {
   transfer.writing = false;  // esp_ota_end consumes the handle, including on failure.
   bool ok          = esp_ota_end(transfer.handle) == ESP_OK && esp_ota_set_boot_partition(transfer.partition) == ESP_OK;
   stop();
-  if (ok) ss2k->rebootFlag = true;
+  if (ok) {
+    EventLog::record(EventLog::Event::FirmwareInstalled);
+    ss2k->rebootFlag = true;
+  }
   return ok;
 }
 }  // namespace
