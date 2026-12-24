@@ -48,6 +48,11 @@ void startWifi() {
   WiFi.persistent(false);
   const char* ssid = userConfig->getSsid();
   configured = ssid[0] != '\0' && strcmp(ssid, DEVICE_NAME) != 0;
+  if (configured && userConfig->getPassword()[0] == '\0') {
+    // An empty password would let the driver join an open network.
+    SS2K_LOG(TAG, "WiFi is off: the saved network has no password");
+    configured = false;
+  }
   if (!configured) {
     WiFi.mode(WIFI_OFF);
     return;
