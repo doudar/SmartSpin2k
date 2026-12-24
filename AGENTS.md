@@ -110,7 +110,7 @@ Boot sequence:
 2. Detect hardware revision using the revision pin and ADC values in `include/boards.h`.
 3. Start stepper serial and optional aux serial for Peloton.
 4. Mount LittleFS.
-5. Load and re-save `userConfig`.
+5. Load and re-save `userConfig`. The save migrates older files and is skipped when the contents already match.
 6. Start configured WiFi in STA mode without waiting; unconfigured units wait for credentials over BLE.
 7. Configure GPIO pins.
 8. Initialize LED state; commanded-reboot quiet mode uses RTC memory so true power cycles still show startup blink behavior.
@@ -181,7 +181,7 @@ Persisted user config. Key fields:
 - BLE preferences: connected power meter, heart monitor, remote, found devices.
 - Logging: UDP logging enabled.
 
-Persistence lives in `src/SmartSpin_parameters.cpp` with JSON serialization to `configFILENAME` in LittleFS. For new config fields, update defaults, JSON output, save, load, and custom characteristic handling if the app needs it.
+Persistence lives in `src/SmartSpin_parameters.cpp` with JSON serialization to `configFILENAME` in LittleFS. `saveToLittleFS()` compares the new JSON with the saved file and leaves flash alone when they match. For new config fields, update defaults, JSON output, save, load, and custom characteristic handling if the app needs it.
 
 ### `SS2K`
 
