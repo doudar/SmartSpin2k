@@ -577,7 +577,7 @@ DirCon notification broadcasts check for an active subscribed recipient before e
 
 ## WiFi station
 
-`src/WifiStation.cpp` starts a configured station without blocking BLE. Station loss stops DirCon and mDNS and clears the advertised IP. Retries run 15 seconds apart in groups of three with a 60-second pause. Keep `CONFIG_ESP_WIFI_SOFTAP_SUPPORT` disabled. Arduino 3.3.11 requests an AP interface even in station-only mode, so the adapter returns an empty AP slot. The maintenance task restarts mDNS and DirCon once a station address is available.
+`src/WifiStation.cpp` starts a configured station without blocking BLE. An empty stored password keeps WiFi off, because `WiFi.begin()` only applies its WPA2 minimum when a password is supplied. `test/test_wifi_station.py` covers this. Station loss stops DirCon and mDNS and clears the advertised IP. Retries run 15 seconds apart in groups of three with a 60-second pause. Keep `CONFIG_ESP_WIFI_SOFTAP_SUPPORT` disabled. Arduino 3.3.11 requests an AP interface even in station-only mode, so the adapter returns an empty AP slot. The maintenance task restarts mDNS and DirCon once a station address is available.
 
 ## Logging
 
