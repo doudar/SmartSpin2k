@@ -29,9 +29,9 @@ connection/disconnection and bounded firmware queues. It does not emulate RF,
 ATT/HCI timing, pairing, scan discovery, ESP32 task scheduling, or electrical
 motor behavior. Production parser source is compiled unchanged except that its
 host wall-clock reads use the test clock. The adapter checks known packet lengths
-before invoking legacy parsers; this is a test safety guard, **not** evidence that
-production rejects malformed packets. Tests record two existing CSC rollover
-bugs as expected failures rather than altering generated packets to hide them.
+before invoking legacy parsers. Separate direct decoder tests exercise truncated
+CSC fields and rollovers of the crank count and both event timers, including
+a complete wrap to zero. Other parsers need their own malformed-packet tests.
 The earlier direct-measurement component suite remains for compatibility, clearly
 labeled, and does not supply the primary comparison's acceptance evidence.
 
@@ -41,6 +41,17 @@ and focused behavior tests close to firmware. The independent simulator package 
 and evaluator; this firmware checkout supplies the thin native adapter. The
 legacy integrated simulator remains for compatibility. No production `develop`
 changes are required.
+
+## Saved-table power and independent pedals
+
+Run `python -m scripts.erg_sim table-ride` for the
+[December 23 Peloton comparison](validation/table-power-2026-12-23.md).
+The firmware sees an imported table, simulated CSC crank events and FTMS
+targets. Assioma watts provide an independent reference. A regression test
+increases the simulated pedal curve by 50% at fixed cadence and verifies that
+the firmware's motor commands, positions and power estimates stay unchanged.
+See the [simulator instructions](../scripts/erg_sim/README.md#replay-the-december-23-peloton-table-ride)
+for refitting and replaying other workouts.
 
 ## Initial learned-table state
 
