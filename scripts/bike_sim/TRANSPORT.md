@@ -69,16 +69,12 @@ compile `CyclePowerData.cpp` and `CscSensorData.cpp` with GCC/G++, and send gene
 wire bytes into those unchanged parsers. GATT interface tests run when dbus-next
 is installed; otherwise those four tests explicitly skip.
 
-Two expected failures document existing CSC firmware defects rather than changing
-sensor payloads to hide them:
-
-- Crank-counter rollover is not interpreted modulo 65536.
-- Event-time rollover subtracts 65535 rather than 65536. Near the 200 RPM parser
-  acceptance limit this can reject a valid sample and preserve stale cadence.
-
-The normal generated CPS/CSC stream and simultaneous CPS event/count rollover
-pass. Expected-failure cases must become ordinary passing tests if the firmware
-parser is later fixed.
+The decoder tests cover simultaneous CPS event/count rollover and independent
+or simultaneous CSC crank, wheel and timestamp rollovers. A 16-bit event clock
+at 1,024 ticks per second wraps every 64 seconds. Zero remains a valid event time
+after rollover. At the 200 RPM acceptance limit a single missing tick can cause
+the decoder to reject valid cadence. The tests also cover truncated CSC fields
+and the initial all-zero idle report.
 
 The cloud workspace has no demonstrated BLE radio or system-bus registration.
 An attempted private D-Bus IPC validation was blocked by its sandbox's socket

@@ -52,14 +52,21 @@ def save_run(output, trace, report, metadata):
         if "first_min_limit_s" in tr:
             text += [f"- Watt-derived min limit first set: {seconds(tr['first_min_limit_s'])}; final (physical axis): {steps(tr['final_min_limit_physical'])}",
                      f"- Watt-derived max limit first set: {seconds(tr['first_max_limit_s'])}; final (physical axis): {steps(tr['final_max_limit_physical'])}"]
+    table_power = "firmware_estimate" in report
+    if table_power:
+        text += ["", "## Table power", "",
+                 "The primary scores compare simulated pedals with requested watts. Only cadence packets reached the firmware. "
+                 f"Its own table estimate tracked the target with a full-workout MAE of **{_metric(report['firmware_estimate']['mae_w'])}**. "
+                 "Both series are in trace.csv."]
     text += ["", "Counts are one per sensor report, not per firmware tick. Episodes group adjacent reports; durations use sample-and-hold. "
              "The plots retain the complete power and error traces. The JSON also contains signed peaks, RMS error, "
              "steady tracking, and time to stay within 20 W for five seconds after each large transition.", "",
-             "The firmware starts with an empty power table and learns during the ride. "
-             "Cadence variability and assumed mechanical limits are configurable. This is software simulation, not hardware validation."]
+             (f"The firmware used the unchanged table from {metadata['initial_table']}. " if table_power else
+              "The firmware starts with an empty power table and learns during the ride. ") +
+             "Cadence variability and assumed mechanical limits are configurable. This is a software simulation."]
     if "power_table" in metadata:
         table = metadata["power_table"]
-        text += ["", f"Final learned table: **{table['supported_cells']}/{table['total_cells']} supported cells**. "
+        text += ["", f"Final table: **{table['supported_cells']}/{table['total_cells']} supported cells**. "
                  "[Table graph](power_table.png) · [PTAB snapshot](learned.ptab) · [CSV](power_table.csv).",
                  "", f"Cadence source: {metadata['cadence_source']}. Plan fingerprint: `{metadata.get('cadence_plan_sha256') or 'n/a'}`."]
     (output/"report.md").write_text('\n'.join(text)+'\n', encoding="utf-8")
@@ -141,7 +148,8 @@ def plot_run(output, trace, title="Random Attacks — production ERG + simulated
     for label in legend.get_texts(): label.set_color(text)
     rider_label = "fixed interval cadence" if cadence_path.exists() else "recorded or stochastic cadence"
     score_note = f"  /  error scores exclude first {tracking['grace_s']:g}s of each interval" if tracking is not None else ""
-    fig.text(.065, .038, f"Production SmartSpin2k ERG  /  fitted bike + {rider_label}  /  raw 1 Hz feedback"+score_note, color="#8da5b7", fontsize=9)
+    signal = "simulated pedals, CSC-only feedback" if score and "firmware_estimate" in score else "raw 1 Hz feedback"
+    fig.text(.065, .038, f"Production SmartSpin2k ERG  /  fitted bike + {rider_label}  /  {signal}"+score_note, color="#8da5b7", fontsize=9)
     fig.savefig(Path(output)/"response.png", dpi=160, facecolor=background)
     fig.savefig(Path(output)/"response.svg", facecolor=background)
     plt.close(fig)
@@ -152,6 +160,8 @@ def plot_run(output, trace, title="Random Attacks — production ERG + simulated
     t = trace[:, 0]/60
     axes[0].plot(t, trace[:, 1], color="#222222", label="Workout target", linewidth=1.5)
     axes[0].plot(t, trace[:, 2], color="#187cba", label="Simulated reported power", linewidth=.8)
+    if score and "firmware_estimate" in score:
+        axes[0].plot(t, trace[:, 13], color="#bd5928", label="Firmware table power", linewidth=.8)
     axes[0].set(ylabel="Power (W)", title=title); axes[0].legend()
     axes[1].plot(t, trace[:, 2]-trace[:, 1], color="#b64a31", linewidth=.7)
     for band in (20, -20): axes[1].axhline(band, color="gray", linestyle="--", linewidth=.6)
@@ -179,7 +189,7 @@ def plot_run(output, trace, title="Random Attacks — production ERG + simulated
     plt.close(fig)
     if (Path(output)/"learned.ptab").exists():
         from .power_table import plot_table
-        plot_table(output, trace)
+        plot_table(output, None if score and "firmware_estimate" in score else trace)
 
 
 def plot_reference(output, data, prediction, baseline, split):
@@ -197,3 +207,46 @@ def plot_reference(output, data, prediction, baseline, split):
     axes[1].plot(data[:, 0]/60, baseline, color="#ac8537", linewidth=.6, alpha=.6, label="Independently fitted zero-lag baseline")
     axes[1].set(xlim=(10, 17), title="Motor response detail"); axes[1].legend()
     fig.savefig(Path(output)/"fit.png", dpi=140); plt.close(fig)
+
+
+def plot_table_ride(output, data, prediction, baseline, split):
+    """Show the same pedal samples against the device and both fitted models."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    t, pedal, smart = data[:, 0], data[:, 1], data[:, 6]
+    valid = (t >= split) & np.isfinite(pedal) & (data[:, 2] >= 40)
+    peak = int(np.argmax(np.where(valid, np.abs(smart-pedal), -1)))
+    start, end = max(0, peak-15), min(len(t)-1, peak+45)
+    window = slice(start, end+1)
+    ink, blue, orange, green = "#182f43", "#156dae", "#bf541c", "#037968"
+    fig = plt.figure(figsize=(14, 7.6), layout="constrained")
+    grid = fig.add_gridspec(2, 2, height_ratios=[1.15, 1])
+    full, measured, model = [fig.add_subplot(cell) for cell in (grid[0, :], grid[1, 0], grid[1, 1])]
+    full.plot(t/60, pedal, color=ink, lw=.8, label="Assioma pedals")
+    full.plot(t/60, smart, color=blue, lw=1, label="SmartTest table power")
+    full.axvline(split/60, color=green, ls="--", label="Start of model holdout")
+    full.axvspan(t[start]/60, t[end]/60, color=orange, alpha=.13, label="Detail below")
+    full.set(xlabel="Ride time (min)", xlim=(0, t[-1]/60))
+    full.set_title("SmartTest and Assioma  /  One-second readings", loc="left", color=ink, fontweight="bold", pad=12)
+    x = t[window]-t[start]
+    for ax in (measured, model):
+        ax.plot(x, pedal[window], color=ink, lw=1.7, marker=".", label="Assioma")
+        ax.set(xlabel=f"Seconds from {start//60}:{start%60:02d}", xlim=(0, x[-1]))
+    measured.plot(x, smart[window], lw=2, color=blue, label="SmartTest")
+    measured.step(x, data[window, 5], where="post", color=orange, ls="--", label="ERG target")
+    measured.set_title(f"Largest held-out meter gap  /  {smart[peak]-pedal[peak]:+.0f} W at {peak//60}:{peak%60:02d}",
+                       loc="left", color=ink, fontweight="bold", pad=12)
+    model.plot(x, baseline[window], color=orange, lw=1.5, ls="--", label="Lag only")
+    model.plot(x, prediction[window], color=green, lw=2, label="Heat and crank inertia")
+    model.set_title("Predicted pedals  /  Recorded motor position and cadence", loc="left", color=ink, fontweight="bold", pad=12)
+    for ax in (full, measured, model):
+        ax.set_ylim(0, np.nanmax([pedal, prediction, smart, baseline])*1.22)
+        ax.set_ylabel("Power (W)")
+        ax.grid(axis="y", alpha=.2)
+        ax.spines[["right", "top"]].set_visible(False)
+        ax.legend(loc="upper left", ncol=len(ax.lines)+1, frameon=False, fontsize=9)
+    fig.savefig(Path(output)/"table_ride.png", dpi=150)
+    plt.close(fig)
