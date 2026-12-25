@@ -1,0 +1,152 @@
+{
+  "bike": {
+    "position_knots": [
+      0,
+      9000,
+      10500,
+      12000,
+      13000,
+      14000,
+      15000,
+      16000,
+      29271
+    ],
+    "watts_at_80rpm": [
+      0,
+      52.03185125466841,
+      79.32746851923388,
+      125.96644511554035,
+      164.7999430217828,
+      205.8460596493954,
+      250.71474841772408,
+      315.72327421248843,
+      1178.4514200348062
+    ],
+    "cadence_exponent": 1.7707676045335627,
+    "lag_s": 0.18717325077138228,
+    "delay_s": 1.2227068310266898,
+    "sample_period_s": 1.0,
+    "noise_w": 4.3016748741576025,
+    "noise_correlation_s": 0.4617332219702499,
+    "min_position": 0,
+    "max_position": 29271,
+    "backlash_steps": 0,
+    "surface": null,
+    "floor_watts_at_80rpm": 0,
+    "floor_cadence_exponent": 1.5,
+    "resistance_step_steps": 0,
+    "resistance_hysteresis_steps": 0,
+    "heat_coefficient_per_c": 0.0018412715467061467,
+    "crank_inertia_kg_m2": 9.690248067260486,
+    "inertia_lag_s": 0.6921346219223306
+  },
+  "start_position": 9012,
+  "identification": {
+    "training_end_s": 2446.6,
+    "training_fraction": 0.65,
+    "training": {
+      "samples": 2358,
+      "mae_w": 4.649082933902171,
+      "rmse_w": 7.849059459304825,
+      "bias_w": -0.262720492033391,
+      "p95_absolute_error_w": 13.389381027436322,
+      "within_20w_fraction": 0.9792196776929601
+    },
+    "holdout": {
+      "samples": 1243,
+      "mae_w": 5.767205106208708,
+      "rmse_w": 9.073975997456552,
+      "bias_w": 0.603357133037432,
+      "p95_absolute_error_w": 16.80555651716477,
+      "within_20w_fraction": 0.9646017699115044
+    },
+    "lag_only_holdout": {
+      "samples": 1243,
+      "mae_w": 9.657711247270274,
+      "rmse_w": 14.419161838221395,
+      "bias_w": 3.987920100676974,
+      "p95_absolute_error_w": 27.076616512447526,
+      "within_20w_fraction": 0.9066773934030571
+    },
+    "lag_and_heat_holdout": {
+      "samples": 1243,
+      "mae_w": 8.407108482328459,
+      "rmse_w": 13.79165547554603,
+      "bias_w": 0.5847536554573589,
+      "p95_absolute_error_w": 26.22300250098892,
+      "within_20w_fraction": 0.915526950925181
+    },
+    "lag_and_inertia_holdout": {
+      "samples": 1243,
+      "mae_w": 6.558548758898646,
+      "rmse_w": 9.56628252692076,
+      "bias_w": 3.0690554188522134,
+      "p95_absolute_error_w": 17.54039647326048,
+      "within_20w_fraction": 0.9597747385358005
+    },
+    "training_position_range": [
+      9012.0,
+      16362.8072
+    ],
+    "training_cadence_range": [
+      66.0,
+      107.666667
+    ],
+    "stationary_variation": {
+      "samples": 1738,
+      "robust_sigma_w": 4.3016748741576025,
+      "lag_one_correlation": 0.11466358790640775,
+      "note": "Effective variation, including model error; not isolated meter noise."
+    }
+  },
+  "lag_only_bike": {
+    "position_knots": [
+      0,
+      9000,
+      10500,
+      12000,
+      13000,
+      14000,
+      15000,
+      16000,
+      29271
+    ],
+    "watts_at_80rpm": [
+      0,
+      55.412732174505344,
+      70.93014527652059,
+      128.0382479442509,
+      164.77026225878117,
+      203.94458817911,
+      247.53670553406252,
+      320.91964116824505,
+      1294.7845799694812
+    ],
+    "cadence_exponent": 1.763321501192732,
+    "lag_s": 0.5470899944069515,
+    "delay_s": 0.531805248493325,
+    "sample_period_s": 1.0,
+    "noise_w": 0,
+    "noise_correlation_s": 0.0,
+    "min_position": 0,
+    "max_position": 29271,
+    "backlash_steps": 0,
+    "surface": null,
+    "floor_watts_at_80rpm": 0,
+    "floor_cadence_exponent": 1.5,
+    "resistance_step_steps": 0,
+    "resistance_hysteresis_steps": 0,
+    "heat_coefficient_per_c": 0.0,
+    "crank_inertia_kg_m2": 0.0,
+    "inertia_lag_s": 0.0
+  },
+  "alignment": {
+    "power_correlation": 0.9993994058835367,
+    "overlap_records": 3765,
+    "alignment_score": 11.271300809155367,
+    "csv_start_device_seconds": 1823.2139999999997,
+    "log_samples": 3886,
+    "target_writes": 92,
+    "max_log_gap_s": 2.0109999999999673
+  }
+}

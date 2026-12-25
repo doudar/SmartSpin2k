@@ -1,4 +1,4 @@
-"""Import observations, never instructions, from a device log and a FIT file."""
+"""Read selected measurements from device logs, FIT and Watt-Studio."""
 
 import csv
 import re
@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 
-def read_log(path):
+def read_log(path, *, temperature=False):
     status, events = [], []
     for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
         stamp = re.search(r"\[(\d+)\]\[[A-Z]\]", line)
@@ -17,7 +17,11 @@ def read_log(path):
         sample = re.search(r"W=(-?\d+) C=(\d+) H=\d+ G=-?\d+ R=(-?\d+) P=(-?\d+)->(-?\d+)", line)
         if sample:
             w, c, r, p, target = map(int, sample.groups())
-            status.append((t, w, c, p, target, r))
+            row = (t, w, c, p, target, r)
+            if temperature:
+                ft = re.search(r"\bFT=(-?\d+(?:\.\d+)?)", line)
+                row += (float(ft[1]) if ft else np.nan,)
+            status.append(row)
         target = re.search(r"ERG Mode Target: (\d+)", line)
         if target:
             events.append((t, int(target[1])))
@@ -52,33 +56,125 @@ def read_fit(path):
     return data
 
 
-def align(log, fit):
+def align(log, fit, *, interpolate=False):
     """Find constant clock offset from shared watts/cadence; refine to 50 ms."""
     base = log[0, 0]
     lt = log[:, 0] - base
+    def observation(ft):
+        if interpolate:
+            return np.column_stack([np.interp(ft, lt, log[:, i]) for i in (1, 2)])
+        idx = np.clip(np.searchsorted(lt, ft, side="right")-1, 0, len(log)-1)
+        return log[idx, 1:3]
+
     # At least 80% overlap; reject unrelated activity files below.
     def score(offset):
         ft = fit[:, 0] + offset
         valid = (ft >= lt[0]) & (ft <= lt[-1])
+        if interpolate:
+            # A missing log interval should not pull the best match onto
+            # another repetition of the workout. Check coverage after fitting.
+            right = np.clip(np.searchsorted(lt, ft), 1, len(lt)-1)
+            valid &= (lt[right]-lt[right-1] <= 3) | (lt[right] == ft)
         if valid.sum() < 0.8 * min(len(log), len(fit)):
             return float("inf")
-        idx = np.clip(np.searchsorted(lt, ft[valid], side="right") - 1, 0, len(log)-1)
-        error = fit[valid, 1:3] - log[idx, 1:3]
+        error = fit[valid, 1:3] - observation(ft[valid])
         return float(np.mean(np.minimum(error[:, 0]**2, 10000)) + 16*np.mean(np.minimum(error[:, 1]**2, 400)))
     extent = max(60, int(abs(fit[-1, 0] - lt[-1])) + 120)
     coarse = min(range(-extent, extent+1), key=score)
     offset = min(np.arange(coarse-2, coarse+2.001, .05), key=score)
+    if not np.isfinite(score(offset)):
+        raise ValueError("Insufficient overlap for log alignment")
     ft = fit[:, 0] + offset
     valid = (ft >= 0) & (ft <= lt[-1])
-    idx = np.clip(np.searchsorted(lt, ft[valid], side="right")-1, 0, len(log)-1)
-    corr = float(np.corrcoef(fit[valid, 1], log[idx, 1])[0, 1])
+    corr = float(np.corrcoef(fit[valid, 1], observation(ft[valid])[:, 0])[0, 1])
     if not np.isfinite(corr) or corr < .85:
-        raise ValueError(f"Log/FIT alignment unreliable: power correlation {corr:.3f}")
+        raise ValueError(f"Log alignment unreliable: power correlation {corr:.3f}")
     return base + float(offset), {"fit_start_device_seconds": base+float(offset), "power_correlation": corr,
                                   "overlap_records": int(valid.sum()), "alignment_score": score(offset)}
 
 
 FIELDS = ["time_s", "power_w", "cadence_rpm", "position_steps", "command_steps", "target_w", "fit_power_w", "fit_cadence_rpm", "fit_target_w"]
+TABLE_FIELDS = ["time_s", "pedal_w", "pedal_rpm", "position_steps", "command_steps", "table_w", "table_rpm", "flywheel_f"]
+
+
+def read_watt_studio(path):
+    """One row per second. Never substitute a different power source or zero for missing pedals."""
+    channels = ("Seconds", "Assioma [ANT+] · Power (W)", "Assioma [ANT+] · Cadence (rpm)",
+                "SmartTest [DirCon] · Power (W)", "SmartTest [DirCon] · FTMS Cadence (rpm)")
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream)
+        header = [" ".join(name.split()) for name in next(reader, [])]
+        if any(header.count(name) != 1 for name in channels):
+            raise ValueError("Expected unique Assioma and SmartTest power/cadence channels")
+        indices = [header.index(name) for name in channels]
+        samples = []
+        for row in reader:
+            if len(row) != len(header):
+                raise ValueError(f"Incomplete Watt-Studio row {reader.line_num}")
+            samples.append([float(row[i]) if row[i].strip() else np.nan for i in indices])
+    data = np.asarray(samples)
+    if (len(data) < 2 or data[0, 0] != 0 or not np.all(np.diff(data[:, 0]) == 1) or
+            not np.all(np.isfinite(data[:, 3:])) or np.isinf(data).any()):
+        raise ValueError("Need continuous one-second timestamps and SmartTest channels")
+    return data
+
+
+def import_table_reference(log_path, csv_path, output):
+    status, events = read_log(log_path, temperature=True)
+    ride = read_watt_studio(csv_path)
+    # Align the same instrument across files. Never time-shift the two power
+    # streams relative to each other to improve their agreement.
+    offset, info = align(status, ride[:, [0, 3, 4]], interpolate=True)
+    info["csv_start_device_seconds"] = info.pop("fit_start_device_seconds")
+    time = ride[:, 0]+offset
+    if time[0] < status[0, 0] or time[-1] > status[-1, 0] or np.any(np.diff(events[:, 0]) < 0):
+        raise ValueError("Need full log coverage and ordered FTMS events")
+    # Include both interpolation anchors at the edges of the recording.
+    first = np.searchsorted(status[:, 0], time[0], side="right")-1
+    last = np.searchsorted(status[:, 0], time[-1])
+    max_gap = float(np.diff(status[first:last+1, 0]).max())
+    if max_gap > 3:
+        raise ValueError("Log gap too long for motor position interpolation")
+    position, command, heat = [np.interp(time, status[:, 0], status[:, col]) for col in (3, 4, 6)]
+    data = np.column_stack((ride[:, :3], position, command, ride[:, 3:], heat))
+    # Preserve missing pedal rows and relative time. Discard HR, addresses,
+    # absolute timestamps, free text and unrelated sensors.
+    np.savetxt(output, data, fmt="%.9g", delimiter=",", header=",".join(TABLE_FIELDS), comments="")
+    # Several FTMS targets can fall between adjacent one-second measurements.
+    events[:, 0] -= offset
+    np.savetxt(Path(output).with_suffix(".targets.csv"), events, fmt=["%.3f", "%d"], delimiter=",",
+               header="time_s,target_w", comments="")
+    info.update(log_samples=len(status), target_writes=int(np.sum(events[:, 1] > 0)), max_log_gap_s=max_gap)
+    return info
+
+
+def load_table_reference(path):
+    """Return one-second measurements with target and age, plus the full command timeline."""
+    with Path(path).open(encoding="utf-8-sig") as stream:
+        if stream.readline().rstrip() != ",".join(TABLE_FIELDS):
+            raise ValueError("Unexpected table ride columns")
+        data = np.genfromtxt(stream, delimiter=",", loose=False)
+    if (data.ndim != 2 or data.shape[1] != len(TABLE_FIELDS) or data[0, 0] != 0 or
+            not np.all(np.diff(data[:, 0]) == 1) or not np.all(np.isfinite(data[:, 3:7])) or
+            np.isinf(data).any() or not np.isfinite(data[:, 1]).any() or (data[:, [2, 6]] < 0).any()):
+        raise ValueError("Invalid table ride reference")
+    # Fill only short, bracketed gaps in the crank input. The independent
+    # pedal watt column remains untouched for all fitting and scoring.
+    good = np.isfinite(data[:, 2])
+    if not good[0] or not good[-1] or np.diff(data[good, 0]).max() > 3:
+        raise ValueError("Missing crank cadence at boundary or for more than two seconds")
+    data[~good, 2] = np.interp(data[~good, 0], data[good, 0], data[good, 2])
+    with Path(path).with_suffix(".targets.csv").open(encoding="utf-8-sig") as stream:
+        if stream.readline().rstrip() != "time_s,target_w":
+            raise ValueError("Unexpected FTMS target columns")
+        events = np.loadtxt(stream, delimiter=",", ndmin=2)
+    if (events.shape[1] != 2 or not np.isfinite(events).all() or np.any(np.diff(events[:, 0]) <= 0)
+            or np.any((events[:, 1] < 0) | (events[:, 1] > 32767) | (events[:, 1] % 1 != 0))):
+        raise ValueError("Expected ordered, finite FTMS targets")
+    idx = np.searchsorted(events[:, 0], data[:, 0], side="right")-1
+    target = np.where(idx >= 0, events[idx, 1], 0)
+    age = np.where(target > 0, data[:, 0]-events[idx, 0], 0)
+    return np.column_stack((data[:, :5], target, data[:, 5:], age)), events
 
 
 def import_reference(log_path, fit_path, output):

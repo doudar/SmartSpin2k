@@ -20,6 +20,7 @@ void initializeVirtualBle(const std::string& profile) {
   cps.chars={&power};csc.chars={&cadence};ftms.chars={&indoor};
   if(profile=="cps_csc")client.services={&cps,&csc};
   else if(profile=="cps")client.services={&cps};
+  else if(profile=="csc")client.services={&csc};
   else if(profile=="ftms")client.services={&ftms};
   else if(profile=="all")client.services={&cps,&csc,&ftms};
   else throw std::invalid_argument("Unsupported virtual BLE profile");

@@ -56,7 +56,7 @@ def plot_table(output, trace=None):
     with plt.rc_context({"text.color": fg, "axes.labelcolor": fg, "xtick.color": fg, "ytick.color": fg,
                          "axes.edgecolor": "#658095", "font.size": 10}):
         fig = plt.figure(figsize=(16, 8), facecolor=bg, layout="constrained")
-        gs = fig.add_gridspec(2, 1, height_ratios=[3.8, 1])
+        gs = fig.add_gridspec(2, 1, height_ratios=[3.8, 1]) if trace is not None else fig.add_gridspec(1, 1)
         ax = fig.add_subplot(gs[0], facecolor=panel)
         colors = ["#bd9af7", "#a6a2fa", "#91bafa", "#85d3fa", "#7de1e4",
                   "#74e9cb", "#b0e68d", "#ecd479", "#efb37b", "#ed8da5"]
@@ -83,11 +83,11 @@ def plot_table(output, trace=None):
                       labelcolor=fg, fontsize=9, title="CADENCE · RPM")
         ax.text(.99, .015, "Dots: stored entries · Lines: joins between entries · No extrapolation",
                 transform=ax.transAxes, ha="right", va="bottom", color="#9eb4c5", fontsize=9)
-        ax3 = fig.add_subplot(gs[1], facecolor=panel)
         if trace is not None:
+            ax3 = fig.add_subplot(gs[1], facecolor=panel)
             ax3.plot(trace[:, 0]/60, trace[:, 7], color="#78e3ed")
-        ax3.set(xlabel="Ride time (min)", ylabel="Supported cells", title="Table learning during the ride")
-        ax3.grid(alpha=.2)
+            ax3.set(xlabel="Ride time (min)", ylabel="Supported cells", title="Table learning during the ride")
+            ax3.grid(alpha=.2)
         supported = int(((readings >= 2) & valid).sum())
         fig.suptitle(f"SmartSpin2k learned power table — {supported}/{valid.size} supported cells, {np.any(valid, axis=1).sum()} cadence rows",
                      fontsize=17, weight="bold")
