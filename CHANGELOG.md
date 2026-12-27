@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Settings are written to flash only when they changed, instead of on every boot and every save.
+- Logging uses about 768 bytes less stack. The Bluetooth task had almost none left when it picked up a saved sensor under heavy load.
 
 ### Hardware
 
