@@ -36,6 +36,7 @@ class TestGearStorage(unittest.TestCase):
 #define SS2K_LOG(...) ((void)0)
 #define FILE_WRITE 1
 std::string fileContents;
+int fileWrites = 0;
 struct File {
   size_t position=0;
   bool valid=true;
@@ -50,7 +51,7 @@ struct File {
 };
 struct MemoryFS {
   void remove(const char*) { fileContents.clear(); }
-  File open(const char*,int mode=0) { File file; file.valid=mode || !fileContents.empty(); return file; }
+  File open(const char*,int mode=0) { if (mode) ++fileWrites; File file; file.valid=mode || !fileContents.empty(); return file; }
 } LittleFS;
 PRODUCTION
 int main() {
@@ -86,6 +87,24 @@ int main() {
   restored.loadFromLittleFS(); assert(restored.getGearProfile().unlimited());
   assert(!deserializeJson(api,restored.returnJSON()));
   assert(api["gearTeeth"].is<JsonArray>() && api["gearTeeth"].size()==0);
+
+  // Boot loads then saves. Fractional values must survive that without a rewrite.
+  config.setInclineMultiplier(3.3f); config.setPowerCorrectionFactor(1.07f); config.setERGSensitivity(4.9f);
+  config.saveToLittleFS();
+  const int writes=fileWrites;
+  const std::string settled=fileContents;
+  for (int boot=0; boot<3; ++boot) {
+    userParameters booted; booted.loadFromLittleFS(); booted.saveToLittleFS();
+    assert(fileWrites==writes && fileContents==settled);
+  }
+  // Any real difference is written, including a file that only has extra bytes.
+  config.setShiftStep(config.getShiftStep()+1); config.saveToLittleFS();
+  assert(fileWrites==writes+1 && fileContents!=settled);
+  const std::string changed=fileContents;
+  fileContents+=' '; config.saveToLittleFS();
+  assert(fileWrites==writes+2 && fileContents==changed);
+  fileContents.clear(); config.saveToLittleFS();
+  assert(fileWrites==writes+3 && fileContents==changed);
 }
 '''.replace("PRODUCTION", production)
         compiler = shutil.which("g++")

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 ### Changed
+- Settings are written to flash only when they changed, instead of on every boot and every save.
 
 ### Hardware
 
