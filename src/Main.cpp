@@ -24,6 +24,7 @@
 #include "BleAppender.h"
 #include "BLE_Custom_Characteristic.h"
 #include "PairedSettings.h"
+#include "EventLog.h"
 #include "BLE_Definitions.h"
 #include <Constants.h>
 #include "settings.h"
@@ -413,6 +414,7 @@ void SS2K::maintenanceLoop(void*) {
       if (_loopOnce) {
         // Important to keep this delay high in order to allow coms to finish.
         delay(1000);
+        EventLog::flush(true);
         ESP.restart();
       }
       _loopOnce = true;
@@ -432,6 +434,7 @@ void SS2K::maintenanceLoop(void*) {
     if (ss2k->saveFlag) {
       ss2k->saveFlag = false;
       userConfig->saveToLittleFS();
+      EventLog::flush();
     }
 
     // Periodic maintenance.
@@ -740,6 +743,7 @@ void SS2K::applyFactoryReset() {
   userConfig->setDefaults();
   powerTable->reset();
   userConfig->saveToLittleFS();
+  EventLog::reset();  // Best effort. Retrying the whole reset over a log failure would keep reformatting flash.
   if (!PairedSettings::finishReset()) return;
   resetDefaultsFlag = false;
   rebootFlag = true;

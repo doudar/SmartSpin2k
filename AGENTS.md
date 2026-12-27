@@ -365,6 +365,8 @@ The WiFi password is write-only. `returnJSON()` is the client serialization (`0x
 
 Both transports enter `PairedSettings::receive()`. BLE callbacks enqueue on a bounded queue and the maintenance task drains it even during OTA. Connection generations and explicit DirCon disconnects invalidate connection-specific sessions. Reads, writes, scan results, logs, and snapshot chunks use per-peer encryption. Keep all secret-bearing values off the shared GATT attribute and broadcast path. Use the public SS2kProtocol headers. Update the upstream library first, then update the pinned commit in `platformio.ini`. Firmware streaming lives in `SettingsUpdate.cpp`. Production builds omit the USB-only `SS2K_TEST_PAIR_BUTTONS` fixture.
 
+`src/EventLog.cpp` keeps two 16-entry rings in the `ss2k-events` NVS namespace: `e00`-`e15` for events and `f00`-`f15` for failed unlocks. Each entry is one u64, so an event costs one 32-byte NVS write. Add no periodic or per-ride events. Unpaired clients can cause failed unlocks at will, so those are limited to four writes per boot, then one an hour, plus any held count before a commanded reboot. Setting changes are held in RAM and written once when the settings are saved. Event numbers and the bit layout are stored data and are decoded by `scripts/read_event_log.py`; never renumber them. `test/test_event_log.py` covers this.
+
 When adding a custom characteristic variable:
 
 1. Add the ID and wire schema in SS2kProtocol, regenerate, then update the public Git dependency pin in `platformio.ini`.

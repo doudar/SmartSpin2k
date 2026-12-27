@@ -6,6 +6,7 @@
  */
 
 #include "PairedSettings.h"
+#include "EventLog.h"
 #include "SettingsUpdate.h"
 #include "ByteUtils.h"
 #include "Main.h"
@@ -163,7 +164,11 @@ BondResult storeBond(BondOp op, Bond& bond) {
   record.bond = bond;
   record.sequence = newest + 1;
   if (nvs_set_blob(db.handle, name, &record, sizeof(record)) != ESP_OK || nvs_commit(db.handle) != ESP_OK) return BondResult::StorageError;
-  if (op == BondOp::Save && !freeSlot) clearBondPeers(oldestId);
+  if (op == BondOp::Save && !freeSlot) {
+    clearBondPeers(oldestId);
+    EventLog::record(EventLog::Event::PairingRemoved, 1);
+  }
+  if (op == BondOp::Save) EventLog::record(EventLog::Event::PairingAdded);
   return BondResult::Ok;
 }
 const mbedtls_md_info_t* sha() { return mbedtls_md_info_from_type(MBEDTLS_MD_SHA256); }
@@ -379,7 +384,10 @@ void dataPacket(Peer& p, const uint8_t* packet, size_t n, Bytes* immediate, bool
     }
     bool removed = storeBond(BondOp::Forget, p.secret->bond) == BondResult::Ok;
     seal(p, {static_cast<uint8_t>(removed ? SS2K_SUCCESS : SS2K_ERROR), SS2K_ID_FORGET_PEER}, immediate);
-    if (removed) clearBondPeers(id);
+    if (removed) {
+      clearBondPeers(id);
+      EventLog::record(EventLog::Event::PairingRemoved);
+    }
     return;
   }
   Bytes reply;
@@ -441,6 +449,7 @@ void process(Peer& p, const uint8_t* data, size_t n, Bytes* immediate) {
       send(p, reply, immediate);
     else
       error(valid ? 5 : 1);
+    if (!valid) EventLog::unlockFailed();
     clear(p);
     return;
   }
@@ -452,6 +461,7 @@ void process(Peer& p, const uint8_t* data, size_t n, Bytes* immediate) {
     if (result != BondResult::Ok) {
       clear(p);
       error(result == BondResult::Unknown ? 3 : 5);
+      if (result == BondResult::Unknown) EventLog::unlockFailed();
       return;
     }
     Bytes reply(33, SS2K_SECURE_CHALLENGE);
@@ -477,6 +487,7 @@ void process(Peer& p, const uint8_t* data, size_t n, Bytes* immediate) {
     if (!proof(*p.secret, "client", true, expected) || mbedtls_ct_memcmp(expected, data + 1, 16) || !proof(*p.secret, "ready", true, ready.data() + 1)) {
       clear(p);
       error(1);
+      EventLog::unlockFailed();
       return;
     }
     const auto result = storeBond(BondOp::Touch, p.secret->bond);
@@ -546,6 +557,7 @@ void disconnect(uint16_t peer) {
 
 void tick() {
   std::lock_guard<std::recursive_mutex> lock(mutex);
+  EventLog::tick();
   SettingsUpdate::tick();
   for (auto it = peers.begin(); it != peers.end();) {
     Peer& p = *it;

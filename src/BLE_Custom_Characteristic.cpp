@@ -15,6 +15,7 @@
 #include "ScanResultProtocol.h"
 #include "CustomCharacteristicEvents.h"
 #include "PairedSettings.h"
+#include "EventLog.h"
 #include <algorithm>
 #include <vector>
 
@@ -406,6 +407,7 @@ std::vector<uint8_t> BLE_ss2kCustomCharacteristic::process(const std::string& rx
         returnValue[0] = cc_success;
         String str     = reinterpret_cast<const char*>(pData);
         str.remove(0, 2);
+        if (str != userConfig->getSsid()) EventLog::settingChanged(EventLog::WiFi);
         userConfig->setSsid(str);
         LOG_BUF_APPEND("(%s)", userConfig->getSsid());
       }
@@ -423,7 +425,10 @@ std::vector<uint8_t> BLE_ss2kCustomCharacteristic::process(const std::string& rx
         String str     = reinterpret_cast<const char*>(pData);
         str.remove(0, 2);
         // An empty write keeps the stored password.
-        if (str.length() > 0) userConfig->setPassword(str);
+        if (str.length() > 0) {
+          if (!userConfig->passwordMatches(str)) EventLog::settingChanged(EventLog::WiFi);
+          userConfig->setPassword(str);
+        }
         LOG_BUF_APPEND("(%s)", "******");
       }
       break;
@@ -451,6 +456,7 @@ std::vector<uint8_t> BLE_ss2kCustomCharacteristic::process(const std::string& rx
         returnValue[0] = cc_success;
         String str     = reinterpret_cast<const char*>(pData);
         str.remove(0, 2);
+        if (str != userConfig->getConnectedPowerMeter()) EventLog::settingChanged(EventLog::PowerMeter);
         userConfig->setConnectedPowerMeter(str);
         LOG_BUF_APPEND("(%s)", userConfig->getConnectedPowerMeter());
       }
@@ -465,6 +471,7 @@ std::vector<uint8_t> BLE_ss2kCustomCharacteristic::process(const std::string& rx
         returnValue[0] = cc_success;
         String str     = reinterpret_cast<const char*>(pData);
         str.remove(0, 2);
+        if (str != userConfig->getConnectedHeartMonitor()) EventLog::settingChanged(EventLog::HeartMonitor);
         userConfig->setConnectedHeartMonitor(str);
         LOG_BUF_APPEND("(%s)", userConfig->getConnectedHeartMonitor());
       }
@@ -796,6 +803,7 @@ std::vector<uint8_t> BLE_ss2kCustomCharacteristic::process(const std::string& rx
       }
       if (rxValue[0] == cc_write) {
         returnValue[0] = cc_success;
+        if (static_cast<bool>(rxValue[2]) != userConfig->getUdpLogEnabled()) EventLog::settingChanged(EventLog::UdpLogging);
         userConfig->setUdpLogEnabled(rxValue[2]);
         LOG_BUF_APPEND("(%s)", userConfig->getUdpLogEnabled() ? "true" : "false");
       }
