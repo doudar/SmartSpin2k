@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The trainer keeps a short event log across power cycles: pairings added or removed, failed unlocks, WiFi, sensor and UDP logging changes, firmware installs and factory resets. It always holds at least the latest 16 events and writes to flash only when one happens. `scripts/read_event_log.py` reads it from a USB flash dump.
 
 ### Changed
+- WiFi now needs a password. A SmartSpin2k saved with an open network (no password) stays off WiFi after this update and keeps working over Bluetooth. To use WiFi again, connect with the companion app over Bluetooth and save a network that has a password.
 
 ### Hardware
 
