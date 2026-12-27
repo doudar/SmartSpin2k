@@ -22,6 +22,8 @@
 #include "BLE_Custom_Characteristic.h"
 #include "BLE_Device_Information_Service.h"
 #include "BLE_OpenBikeControl_Service.h"
+#include "CentralLinkSubscribers.h"
+#include <host/ble_hs.h>
 
 // BLE Server Settings
 SpinBLEServer spinBLEServer;
@@ -118,11 +120,105 @@ void BLERequestMtuExchange(uint16_t connectionHandle) {
   }
 }
 
+// ---- Clients on links the SmartSpin2K opened itself ----
+// The SmartSpin2K connects out to its power meter. When that meter is a tablet app broadcasting power, another app on
+// the same tablet can reach our services over that link. NimBLE-cpp records subscriptions only for links that came in
+// through advertising, so such a client could write the control point but never heard back. Every GAP event reaches
+// this listener; it records subscriptions on links where we are the central, and the server sends to them too.
+static constexpr size_t kCentralLinkSubscriptions = 16;
+static CentralLinkSubscribers<kCentralLinkSubscriptions> centralLinkSubscribers;
+static portMUX_TYPE centralLinkLock = portMUX_INITIALIZER_UNLOCKED;
+
+static int centralLinkGapEvent(struct ble_gap_event* event, void* /*arg*/) {
+  switch (event->type) {
+    case BLE_GAP_EVENT_SUBSCRIBE: {
+      const uint16_t conn = event->subscribe.conn_handle;
+      const bool notify   = event->subscribe.cur_notify;
+      const bool indicate = event->subscribe.cur_indicate;
+      ble_gap_conn_desc desc;
+      if (ble_gap_conn_find(conn, &desc) != 0) {
+        // The link is already gone (a subscription ended by disconnection).
+        portENTER_CRITICAL(&centralLinkLock);
+        centralLinkSubscribers.removeConnection(conn);
+        portEXIT_CRITICAL(&centralLinkLock);
+        break;
+      }
+      // Links that came in through advertising are handled by NimBLE's server itself.
+      if (desc.role != BLE_GAP_ROLE_MASTER) break;
+      portENTER_CRITICAL(&centralLinkLock);
+      const bool stored = centralLinkSubscribers.update(conn, event->subscribe.attr_handle, notify, indicate);
+      portEXIT_CRITICAL(&centralLinkLock);
+      if (stored) {
+        SS2K_LOG(BLE_SERVER_LOG_TAG, "Client on our own link %s (conn %d): handle %d %s", NimBLEAddress(desc.peer_id_addr).toString().c_str(), conn,
+                 event->subscribe.attr_handle, indicate ? "indications on" : (notify ? "notifications on" : "off"));
+      } else {
+        SS2K_LOGW(BLE_SERVER_LOG_TAG, "No room for another subscription on our own link (conn %d, handle %d)", conn, event->subscribe.attr_handle);
+      }
+      break;
+    }
+    case BLE_GAP_EVENT_DISCONNECT: {
+      const uint16_t conn = event->disconnect.conn.conn_handle;
+      portENTER_CRITICAL(&centralLinkLock);
+      centralLinkSubscribers.removeConnection(conn);
+      portEXIT_CRITICAL(&centralLinkLock);
+      break;
+    }
+    default:
+      break;
+  }
+  return 0;
+}
+
+void SpinBLEServer::notifyCentralLinks(NimBLECharacteristic* characteristic) {
+  if (characteristic == nullptr) return;
+  const uint16_t attr = characteristic->getHandle();
+  uint16_t conns[kCentralLinkSubscriptions];
+  bool useIndication[kCentralLinkSubscriptions];
+  portENTER_CRITICAL(&centralLinkLock);
+  const size_t n = centralLinkSubscribers.collect(attr, conns, useIndication, kCentralLinkSubscriptions);
+  portEXIT_CRITICAL(&centralLinkLock);
+  if (n == 0) return;
+  const NimBLEAttValue value = characteristic->getValue();
+  for (size_t i = 0; i < n; i++) {
+    // The copy above can go stale: a link that went away (its handle possibly reused by a new one) was removed from the
+    // table on its disconnect, and a new link is only added by its own subscription. Check again right before sending.
+    portENTER_CRITICAL(&centralLinkLock);
+    const bool stillSubscribed = centralLinkSubscribers.contains(conns[i], attr);
+    portEXIT_CRITICAL(&centralLinkLock);
+    if (!stillSubscribed) continue;
+    os_mbuf* om = ble_hs_mbuf_from_flat(value.data(), value.size());
+    if (om == nullptr) return;  // out of buffers: the next update sends again
+    // The stack frees [om] in both cases.
+    const int rc = useIndication[i] ? ble_gatts_indicate_custom(conns[i], attr, om) : ble_gatts_notify_custom(conns[i], attr, om);
+    if (rc != 0) {
+      // A failure that lasts (a congested link) would warn twice a second per characteristic: say it when the
+      // error changes, or every 10 s while it goes on. (Shared by the tasks that send; only the logging depends on it.)
+      static int lastRc            = 0;
+      static unsigned long lastLog = 0;
+      const unsigned long now      = millis();
+      if (rc != lastRc || now - lastLog >= 10000) {
+        SS2K_LOGW(BLE_SERVER_LOG_TAG, "Send to our own link failed (conn %d, handle %d): rc=%d", conns[i], attr, rc);
+        lastRc  = rc;
+        lastLog = now;
+      }
+    }
+  }
+}
+
+void SpinBLEServer::notifyAll(NimBLECharacteristic* characteristic) {
+  if (characteristic == nullptr) return;
+  characteristic->notify();
+  notifyCentralLinks(characteristic);
+}
+
 void startBLEServer() {
   // Server Setup
   SS2K_LOG(BLE_SERVER_LOG_TAG, "Starting BLE Server");
   spinBLEServer.pServer = BLEDevice::createServer();
   spinBLEServer.pServer->setCallbacks(new MyServerCallbacks());
+  if (!NimBLEDevice::setCustomGapHandler(centralLinkGapEvent)) {
+    SS2K_LOGE(BLE_SERVER_LOG_TAG, "Unable to listen for subscriptions on our own links");
+  }
 
   // start services
   BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();

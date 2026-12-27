@@ -76,6 +76,11 @@ class SpinBLEServer {
   double calculateSpeed();
   void update();
   int connectedClientCount();
+  // Sends [characteristic]'s value to its subscribers: the usual ones, and a client on a link the SmartSpin2K opened
+  // itself (an app on the tablet it reads its power from), which NimBLE's own subscriber list leaves out.
+  void notifyAll(NimBLECharacteristic* characteristic);
+  // Only the clients on links the SmartSpin2K opened itself (see CentralLinkSubscribers.h).
+  void notifyCentralLinks(NimBLECharacteristic* characteristic);
   // Queue to store writes to any of the callbacks to the server
   std::queue<std::string> writeCache;
 };
