@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added a cadence-only ride replay for table-powered SmartSpin2k and a host test of an experimental pedal power estimate against Assioma measurements.
 
 ### Changed
+- With pTab4Pwr, reported watts and ERG feedback include the effort of accelerating the flywheel. ERG also anticipates rising cadence when looking up resistance with table power or standalone power pedals. Measured pedal watts stay unchanged. Connected FTMS bikes and wired Peloton power bypass prediction.
 - Fixed cycling speed and cadence readings when BLE event timers or revolution counters roll over. Incomplete packets are ignored.
 
 ### Hardware

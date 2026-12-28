@@ -50,6 +50,11 @@ The firmware sees an imported table, simulated CSC crank events and FTMS
 targets. Assioma watts provide an independent reference. A regression test
 increases the simulated pedal curve by 50% at fixed cadence and verifies that
 the firmware's motor commands, positions and power estimates stay unchanged.
+Use `--cadence-period 1` to reproduce the 1 Hz test. The report includes
+first-five-second pedal peaks, the firmware readings at the worst peak, and
+the difference between estimated and independently modeled power.
+For workouts with a power meter, `run --meter-table bike.ptab` loads the
+table for ERG lookups and sends simulated Cycling Power and CSC packets.
 See the [simulator instructions](../scripts/erg_sim/README.md#replay-the-december-23-peloton-table-ride)
 for refitting and replaying other workouts.
 

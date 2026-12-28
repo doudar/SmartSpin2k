@@ -9,6 +9,7 @@
 
 #include <NimBLEDevice.h>
 #include <NimBLEScan.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <Arduino.h>
@@ -143,6 +144,8 @@ class SpinBLEAdvertisedDevice {
     return advertisedDevice;
   }
   NimBLEAddress peerAddress;
+  // Read by ERG across tasks. Fits beside the 7-byte address on ESP32.
+  std::atomic<bool> isFTMS{false};
 
   std::string uniqueName = "";  // Stable identifier using adevName2UniqueName()
 

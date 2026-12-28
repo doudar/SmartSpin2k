@@ -53,17 +53,21 @@ def save_run(output, trace, report, metadata):
             text += [f"- Watt-derived min limit first set: {seconds(tr['first_min_limit_s'])}; final (physical axis): {steps(tr['final_min_limit_physical'])}",
                      f"- Watt-derived max limit first set: {seconds(tr['first_max_limit_s'])}; final (physical axis): {steps(tr['final_max_limit_physical'])}"]
     table_power = "firmware_estimate" in report
+    table_note = "The firmware starts with an empty power table and learns during the ride. "
     if table_power:
+        table_note = f"The firmware used the unchanged table from {metadata['initial_table']}. "
         text += ["", "## Table power", "",
                  "The primary scores compare simulated pedals with requested watts. Only cadence packets reached the firmware. "
                  f"Its own table estimate tracked the target with a full-workout MAE of **{_metric(report['firmware_estimate']['mae_w'])}**. "
                  "Both series are in trace.csv."]
+    elif metadata.get("feedback") == "power meter with CPS and CSC":
+        table_note = f"The firmware starts with {metadata['initial_table']} and learns from measured power. "
+        text += ["", "## Power meter", "",
+                 "Scores use the 1 Hz power packets delivered to the firmware. The trace also includes continuous simulated power at each motor tick."]
     text += ["", "Counts are one per sensor report, not per firmware tick. Episodes group adjacent reports; durations use sample-and-hold. "
              "The plots retain the complete power and error traces. The JSON also contains signed peaks, RMS error, "
              "steady tracking, and time to stay within 20 W for five seconds after each large transition.", "",
-             (f"The firmware used the unchanged table from {metadata['initial_table']}. " if table_power else
-              "The firmware starts with an empty power table and learns during the ride. ") +
-             "Cadence variability and assumed mechanical limits are configurable. This is a software simulation."]
+             table_note + "Cadence variability and assumed mechanical limits are configurable. This is a software simulation."]
     if "power_table" in metadata:
         table = metadata["power_table"]
         text += ["", f"Final table: **{table['supported_cells']}/{table['total_cells']} supported cells**. "

@@ -75,10 +75,13 @@ inline unsigned long millis() { return clockMs; }
 
 class Bridge:
     def __init__(self, exe, log, position=7433, lo=0, hi=24482, speed=3500, sensitivity=5, min_watts=50,
-                 max_watts=2000, shift_step=1000, homed=True, packet_ingress=False, power_table=None):
+                 max_watts=2000, shift_step=1000, homed=True, packet_ingress=False, power_table=None, meter_table=None):
         self.table_power = power_table is not None
-        if self.table_power and not (packet_ingress and homed and lo == 0 and lo <= position <= hi):
-            raise ValueError("Table power requires packet ingress and homed travel from zero")
+        if self.table_power and meter_table is not None:
+            raise ValueError("Choose either table power or meter feedback")
+        saved = power_table if self.table_power else meter_table
+        if saved is not None and not (packet_ingress and homed and lo == 0 and lo <= position <= hi):
+            raise ValueError("A saved table requires packet ingress and homed travel from zero")
         self.packet_ingress = packet_ingress
         self.log = Path(log).open("w", encoding="utf-8")
         self.process = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -88,12 +91,13 @@ class Bridge:
             # lo/hi are saved homing limits; unhomed sessions ignore them.
             init = (f"I {round(position)} {round(lo)} {round(hi)} {speed} {sensitivity} {min_watts} "
                     f"{max_watts} {shift_step} {int(homed)}")
-            reply = self.exchange(init + (" 1" if self.table_power else ""))
-            if reply[:2] != ["I", "1"] or len(reply) != (3 if self.table_power else 2):
+            mode = " 1" if self.table_power else " 2" if meter_table is not None else ""
+            reply = self.exchange(init + mode)
+            if reply[:2] != ["I", "1"] or len(reply) != (3 if saved is not None else 2):
                 raise RuntimeError("Bridge protocol version mismatch")
-            if self.table_power:
+            if saved is not None:
                 from .bikes import firmware_snapshot
-                self.initial_table = firmware_snapshot(power_table, self.power_table(), hi, int(reply[2]))
+                self.initial_table = firmware_snapshot(saved, self.power_table(), hi, int(reply[2]))
                 self.load_power_table(self.initial_table)
             if packet_ingress:
                 self.control(bytes([0]))

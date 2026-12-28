@@ -1,4 +1,4 @@
-"""Causal 1 Hz cadence and live brake observer. No pedal feedback to firmware."""
+"""Causal 1 Hz cadence, live brake response and ERG lookup projection."""
 
 from pathlib import Path
 import subprocess
@@ -40,6 +40,9 @@ int main() {
   // 80 to 90 RPM in 1 s at J = 6 gives 55.93 W before the 3/8 filter.
   assert(up.update(1000, 1000, 90, 200) == 221);
   assert(down.update(1000, 1000, 80, 200) == 179);
+  assert(up.brakeTarget(355, 30) == 325);
+  assert(up.brakeTarget(80, 30) == 70);
+  assert(down.brakeTarget(355, 30) == 355);  // never add brake during a slowdown
   for (unsigned now = 1001; now < 2000; ++now) {
     assert(up.update(now, 1000, 90, 200) == 221);
     assert(up.update(now, 1000, 90, 280) == 251); // live resistance still changes the estimate
@@ -47,6 +50,7 @@ int main() {
   assert(up.update(2000, 2000, 90, 200) == 213);
   for (unsigned t = 3000; t <= 30000; t += 1000) up.update(t, t, 90, 200);
   assert(up.update(31000, 31000, 90, 200) == 200);
+  assert(up.brakeTarget(355, 30) == 355);
   for (unsigned i = 32; i < 1032; ++i) {
     int w = up.update(i*1000, i*1000, i%2 ? 91 : 89, 200);
     assert(w >= 197 && w <= 203);
@@ -55,6 +59,25 @@ int main() {
   assert(jitter.update(0, 0, 80, 200) == 200);
   assert(jitter.update(1200, 1200, 90, 200) == 217); // use the real period
   assert(jitter.update(2200, 2200, 190, 200) <= 249); // capped even on a bad jump
+
+  Estimate meter;
+  meter.observeCadence(0, 0, 80);
+  meter.observeCadence(1000, 1000, 82);
+  // +2 RPM/s projects to 86 RPM at 2s, with 4 W of inertia at this cadence.
+  assert(meter.brakeTarget(200, 30) == 187);
+  meter.observeCadence(1400, 1000, 82);
+  assert(meter.brakeTarget(200, 30) == 187);
+  meter.observeCadence(2501, 1000, 82);
+  assert(!meter.active() && meter.brakeTarget(200, 30) == 200);
+  meter.observeCadence(3000, 3000, 100);
+  meter.observeCadence(4000, 4000, 101);
+  assert(meter.brakeTarget(200, 30) == 200); // lone rounding tick
+
+  Estimate live;
+  assert(live.update(0, 0, 80, 200, 350) == 200);
+  assert(live.update(350, 0, 80, 280, 350) == 230);
+  assert(live.update(700, 0, 80, 280, 350) == 244);
+  assert(live.brakeTarget(200, 30) == 200);
 
   Estimate stopped;
   assert(stopped.update(0, 0, 90, 200) == 200);
@@ -73,6 +96,7 @@ int main() {
   Estimate wrapping;
   assert(wrapping.update(UINT32_MAX-999, UINT32_MAX-999, 80, 200) == 200);
   assert(wrapping.update(0, 0, 90, 200) == 221);
+  assert(wrapping.brakeTarget(355, 30) == 325);
   assert(wrapping.update(1501, 0, 90, 200) == Estimate::Unavailable);
   assert(wrapping.update(2000, 2000, 40, 4000) == 4000);
   assert(wrapping.update(3000, 3000, 200, 4000) == 4000);

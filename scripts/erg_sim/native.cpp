@@ -43,7 +43,10 @@ void userParameters::saveToLittleFS() {}
 /* VIRTUAL_BLE_DECLARATIONS */
 /* VIRTUAL_FTMS_DECLARATIONS */
 #else
-struct { bool connectedPM = true; } spinBLEClient;
+struct {
+  bool connectedPM = true;
+  struct { bool isFTMS = false; } myBLEDevices[1];
+} spinBLEClient;
 struct { int spinDownFlag = 0; } spinBLEServer;
 #endif
 struct { int dirPin = 0; float homingSensitivityScaler = 1; } currentBoard;
@@ -163,10 +166,12 @@ int main() {
     if (op == 'I') {
       int pos, lo, hi, speed, minWatts, maxWatts, shiftStep, homed; double sensitivity;
       if (initialized || !(input >> pos >> lo >> hi >> speed >> sensitivity >> minWatts >> maxWatts >> shiftStep >> homed)) return 2;
-      // Older bridge clients omit the optional saved-table mode.
+      // 0 (or omitted) starts empty, 1 uses table power, 2 seeds a meter ride.
+      int tableMode = 0;
       input >> std::ws;
-      if (!input.eof() && !(input >> tablePower)) return 2;
-      if (tablePower && (!homed || lo != 0 || pos < lo || pos > hi)) return 2;
+      if (!input.eof() && (!(input >> tableMode) || tableMode < 0 || tableMode > 2)) return 2;
+      tablePower = tableMode == 1;
+      if (tableMode && (!homed || lo != 0 || pos < lo || pos > hi)) return 2;
       initialized = true;
       userConfig->setPTab4Pwr(tablePower);
       userConfig->setERGSensitivity(sensitivity); userConfig->setStepperSpeed(speed);
@@ -194,10 +199,10 @@ int main() {
       userConfig->setPowerCorrectionFactor(1);
       virtualBleConnect(tablePower ? "csc" : "cps_csc");
 #else
-      if (tablePower) return 2;
+      if (tableMode) return 2;
 #endif
       std::cout << "I 1";
-      if (tablePower) std::cout << ' ' << MINIMUM_RELIABLE_POSITIONS + 1;  // BLE_powerTableData write policy.
+      if (tableMode) std::cout << ' ' << MINIMUM_RELIABLE_POSITIONS + 1;  // BLE_powerTableData write policy.
       std::cout << '\n' << std::flush;
     } else if (!initialized) return 2;
 #ifdef SS2K_PACKET_INGRESS

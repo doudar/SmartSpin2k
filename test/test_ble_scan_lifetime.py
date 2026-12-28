@@ -28,6 +28,7 @@ class TestBleScanLifetime(unittest.TestCase):
         ))
         harness = r'''
 #include <cassert>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -130,15 +131,21 @@ int main() {
   assert(slot.uniqueName == "CAD-BLE0418789 B1");
 
   NimBLERemoteService cps{CYCLINGPOWERSERVICE_UUID}, ftms{FITNESSMACHINESERVICE_UUID}, csc{CSCSERVICE_UUID}, echelon{ECHELON_DEVICE_UUID};
+  slot.set(attempt.get(), BLE_HS_CONN_HANDLE_NONE, FITNESSMACHINESERVICE_UUID);
+  assert(!slot.isFTMS); // a scan result is not a connected bike
   client.services = {&cps, &csc};
   slot.set(attempt.get(), 1);
   assert(slot.standalonePowerMeter);
+  assert(!slot.isFTMS);
   slot.reset(false);
   assert(!slot.standalonePowerMeter);
   for (auto services : std::vector<std::vector<NimBLERemoteService*>>{{&cps,&ftms},{&ftms,&cps},{&ftms},{&cps,&echelon},{&csc}}) {
     client.services = services;
     slot.set(attempt.get(), 1);
+    assert(slot.isFTMS == (services.front() == &ftms || services.back() == &ftms));
     assert(!slot.standalonePowerMeter);
+    slot.reset(false);
+    assert(!slot.isFTMS);
   }
   client.services = {&cps};
   auto ic4 = *attempt;

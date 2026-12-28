@@ -77,7 +77,9 @@ def main():
     sim.add_argument("--firmware-position", type=int, default=None,
                      help="unhomed boot coordinate; default is the Unlimited start gear, 8 x shift step")
     sim.add_argument("--exe", type=Path, default=None, help="reuse an already built native bridge")
-    sim.add_argument("--power-table", type=Path, help="enable pTab4Pwr with a matching learned CSV export and CSC-only packets")
+    tables = sim.add_mutually_exclusive_group()
+    tables.add_argument("--power-table", type=Path, help="enable pTab4Pwr with a matching learned CSV export and CSC-only packets")
+    tables.add_argument("--meter-table", type=Path, help="load a saved table for ERG lookups and use power-meter and cadence packets")
     sim.add_argument("--floor-watts", type=float, default=None,
                      help="bike power at minimum resistance and 80 RPM (scales with cadence^1.5); default: profile value or 0")
     imp = sub.add_parser("import-ptab", help="convert a learned power-table CSV export into a bike profile")
@@ -158,21 +160,28 @@ def main():
         if args.variation is not None: rider.variation_rpm = args.variation
         rider.__post_init__()
         workout = Workout.load(args.workout, args.ftp)
-        packets = args.power_table is not None
+        packets = args.power_table is not None or args.meter_table is not None
         exe = args.exe or build(args.output/"native", packet_ingress=packets)
         start = resolve_start(args.start_position, profile, cfg)
         trace, metadata = run(workout, cfg, exe, args.output, seed=args.seed, speed=args.speed, tick_ms=args.tick_ms,
                               sensitivity=args.sensitivity, rider_config=rider, rider_mode=args.rider_mode,
                               initial_position=start, firmware_position=args.firmware_position, packet_ingress=packets,
-                              power_table=args.power_table, **setup(args))
+                              power_table=args.power_table, meter_table=args.meter_table, **setup(args))
         metadata.update(workout=args.workout.name, ftp_w=args.ftp, profile=str(args.profile), bike=asdict(cfg))
-        scores = grade(trace, workout.duration, workout)
-        if packets:
+        reports = trace
+        if args.meter_table is not None:
+            # Packet mode retains every integration tick for diagnostics.
+            # The CLI uses the default 1 Hz meter with no transport delay.
+            reports = trace[::1000//args.tick_ms].copy()
+            reports[:, 2] = reports[:, 14]
+            metadata["power_evaluation_signal"] = "1 Hz delivered CPS watts (latest_delivered_sensor_power_w)"
+        scores = grade(reports, workout.duration, workout)
+        if args.power_table is not None:
             scores["firmware_estimate"] = grade(trace[:, [0, 1, 13]], workout.duration, workout)
         scores["travel"] = travel_summary(trace, workout.duration, cfg.min_position, cfg.max_position)
-        save_run(args.output, trace, scores, metadata)
+        save_run(args.output, reports, scores, metadata)
         if not args.no_plot:
-            plot_run(args.output, trace, f"{args.workout.stem} — {profile.get('name', args.profile.stem)}, {metadata['homing']}, FTP {args.ftp:g} W, seed {args.seed}",
+            plot_run(args.output, reports, f"{args.workout.stem} — {profile.get('name', args.profile.stem)}, {metadata['homing']}, FTP {args.ftp:g} W, seed {args.seed}",
                      workout=workout, ftp=args.ftp, score=scores, travel=(cfg.min_position, cfg.max_position))
         print((args.output/"report.md").read_text(encoding="utf-8"))
         print(f"Simulated {workout.duration:.0f}s in {metadata['wall_seconds']:.2f}s. Results: {args.output}")

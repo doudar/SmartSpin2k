@@ -133,7 +133,7 @@ slope. Both models use this rule. Across the 431 paired seconds of all
 lag alone. The combined model's MAE was 26.24 W in the first five seconds
 and 7.80 W afterward. Rapid changes remain harder to predict.
 
-### Replaying the controller
+### Replaying the original controller
 
 The host loads the [supplied app export](../../scripts/erg_sim/profiles/tables/peloton_20261223.ptab)
 once. It preserves 99 filled and 201 empty cells and uses the recorded
@@ -162,11 +162,11 @@ four-second interruption in cadence packets. Those timings are synthetic.
 
 ### Can the ESP32 estimate pedal power at 1 Hz?
 
-The [C++ prototype](../../include/PredictedPedals.h) needs the latest
+The [C++ estimator](../../include/PredictedPedals.h) needs the latest
 cadence value and its timestamp, plus the existing temperature-corrected
-table lookup at the current motor position, before smoothing. It operates
-only in the host replay. The firmware's reported watts, ERG feedback,
-table learning and flywheel heat input are unchanged.
+table lookup at the current motor position, before smoothing. The initial
+experiment below kept motor positions fixed to the log. The [closed-loop
+comparison](#pedal-estimates-and-erg-lookahead) lets ERG move the motor.
 
 Run `python -m scripts.erg_sim.pedals`. The [device snapshots](../../test/data/table_power_20261223.device.csv)
 preserve integer RPM, position, resistance level and reported watts at
@@ -212,10 +212,91 @@ fit measures a physical flywheel constant. One ride cannot establish
 transfer to another bike. A second ride logging packet timestamps and
 both estimates alongside real pedals would test that assumption.
 
-The standalone Xtensa `-Os` probes measured 12 bytes of state, 32 bytes
+The original standalone Xtensa `-Os` probes measured 12 bytes of state, 32 bytes
 of stack and 270 / 274 bytes of code and constants on ESP32 / ESP32-S3.
 There are no allocations. The estimate of 100–200 cycles per fresh update
 excludes the existing table lookup. Hardware timing remains unmeasured.
+
+### Pedal estimates and ERG lookahead
+
+With pTab4Pwr, the firmware now reports estimated pedal watts and uses those
+same watts for ERG feedback. A separate power meter supplies its own watts
+for both. In either case ERG can reduce the resistance lookup when cadence
+is rising. A connected FTMS bike or active Peloton serial power bypasses
+the estimator. A wired resistance signal alone does not disable it.
+
+The estimate combines the live brake load with its recent history and the
+signed change in rotational energy. The firmware updates brake lag at the
+table publication rate. It counts crank acceleration only once per accepted
+cadence timestamp and accumulates at least 500 ms between rate calculations.
+An expired sample, a stop, a power-source change or a new table origin clears
+the history. Only brake work drives the flywheel heat model.
+
+The lookup projects the cadence increase over two seconds, capped at 6 RPM.
+It subtracts positive inertia watts and converts the remaining torque back
+to equivalent watts at the current cadence. A normal adjustment is limited to
+one table column (30 W). For an increase over 88 W with evidence of acceleration,
+ERG can leave up to a quarter of the increase for later reports during the
+first two seconds. It takes the larger of the two reductions. The combined
+limit is 44 W or one eighth of the target, whichever is smaller. Falling
+cadence cannot trigger extra resistance through this forecast. The requested
+watts, power safety limits, motor travel bounds and overall timeout still apply.
+
+Run `python -m scripts.erg_sim table-ride --cadence-period 1` to test the
+1 Hz case. The table below compares the merged baseline (`bc16c88f`) with
+the new firmware using the same recorded cadence, target commands, table
+and independently simulated pedals. Each peak is the highest one-second
+pedal report in the first five seconds of a 135 → 355 W step. There are
+15 such steps. The last column covers all 3,722 ERG seconds.
+
+| CSC rate | Mean peak, W | Worst peak, W | Pedals vs target MAE, W |
+|---|---:|---:|---:|
+| 1 Hz | 430.6 → 375.1 | 525 → 443 | 12.70 → 11.57 |
+| 2 Hz | 422.3 → 390.7 | 511 → 438 | 12.42 → 11.60 |
+| 4 Hz | 418.2 → 386.8 | 481 → 431 | 12.28 → 11.39 |
+
+At 1 Hz, the mean absolute difference between the firmware output and the
+simulated pedals fell from 8.99 to 7.91 W overall and from 25.85 to 20.92 W
+in the first five seconds of all target changes. The tradeoff is a brief
+undershoot. Five to ten seconds into the 355 W efforts, simulated power
+averaged 351 W and reached a low of 317 W. Mean absolute error in that
+window fell from 25.3 to 12.3 W. Summing absolute motor position changes
+between successive one-second reports gives about 5% more movement at 1 Hz.
+This measure misses reversals between samples.
+
+At **43:53**, cadence had climbed from 84 to 102 RPM in three seconds.
+The new firmware saw 99 RPM and reported 322 W at the 443 W simulated
+peak. Replaying the exact same motor pulses at 84 RPM from 43:50 produced
+317 W at that instant. Faster rotation at the loaded brake contributed
+about 82 W and acceleration contributed 44 W. The separately recorded
+Assiomas read 454 W at 43:53. The largest recorded meter gap at **44:53**
+was a different effort. At that second the baseline and revised simulations
+produced 464 W and 395 W respectively. The original pedals read 463 W.
+
+Holding cadence at 90, 95 or 100 RPM before and through that 355 W step
+allowed ERG to choose its own position. In each case the motor reached
+the first command and table power settled within 1 W of target. The
+independent model settled near 371, 370 and 367 W respectively. A correct
+position for a given table can still leave a steady calibration error.
+The predictor does not change table calibration. The original ride informed
+both models, and this controller comparison needs validation on another ride.
+
+The separate meter regression loads the same table and sends 1 Hz power
+and cadence packets. Five synthetic 135 → 355 W transitions with increasing
+cadence surges reduced the worst continuous simulated crank peak from
+482 to 440 W. This test also checks recovery and that the incoming meter
+value remains the firmware measurement.
+
+Xtensa `-Os` probes for both release boards put `ErgMode` at 392 bytes
+(+16 once at boot), including 12 bytes of predictor state. The BLE client
+stays at 440 bytes. There are no per-sample allocations. The observed
+compiler stack frames for `runERG` and the seek handler changed by −16 and
++16 bytes respectively. The new helpers use 32-byte frames. Maximum stack
+depth on the device remains unmeasured.
+Budget roughly 100–300 extra cycles for fresh fixed-point calculations
+and tens of cycles for a held sample, excluding locks and table searches.
+A changed forecast can trigger an additional checked lookup at the cadence
+update rate. CPU timing and motor motion still need measurement on hardware.
 
 ### Would changing temperature correction help?
 

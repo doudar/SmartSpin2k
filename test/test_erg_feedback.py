@@ -48,14 +48,17 @@ userParameters* userConfig = &config;
 void userParameters::saveToLittleFS() {}
 struct SS2K {
   int32_t current=10083, target=10083;
-  bool stepperIsRunning=false, resetPowerTableFlag=false;
+  bool stepperIsRunning=false, resetPowerTableFlag=false, pelotonIsConnected=false;
   int32_t getCurrentPosition() { return current; }
   int32_t getTargetPosition() { return target; }
   bool tablePower=false;
   bool usePowerTableForPower() { return tablePower; }
 } motor;
 SS2K* ss2k = &motor;
-struct { bool connectedPM=true; } spinBLEClient;
+struct {
+  bool connectedPM=true;
+  struct { bool isFTMS=false; } myBLEDevices[2];
+} spinBLEClient;
 struct { int spinDownFlag=0; } spinBLEServer;
 struct { void remove(const char*) {} } LittleFS;
 void PowerBuffer::reset() { for(auto& entry:powerEntry) entry.readings=0; }
@@ -152,6 +155,96 @@ void trainTrustedLow(int sensitivity, int watts=100) {
 
 int main(int argc,char** argv) {
   assert(argc==2); std::string scenario=argv[1];
+  if(scenario=="pedal_output") {
+    // Freeze the table at 170 W (155 reference W). Only cadence can change
+    // the published value. Heat and the stored table must not see the change.
+    setup(0,170);
+    rtConfig->setFTMSMode(17);
+    motor.tablePower=true;
+    spinBLEClient.connectedPM=false;
+    FlywheelTemperature brake;
+    auto sample=[&](int rpm, unsigned elapsed=1000) {
+      clockMs+=elapsed;
+      if(rpm>=0) rtConfig->cad.setValue(rpm);
+      controller.runERG();
+      brake.update(clockMs,rtConfig->cad.getValueTimestamp(),155);
+      assert(std::abs(brake.discCelsius()-table.flywheel.discCelsius())<0.001);
+      const auto out=rtConfig->watts.getValueSample();
+      assert(out.source==PowerSource::Table && out.timestamp==clockMs && !out.simulate);
+      assert(!table.samples);
+      return out.value;
+    };
+    rtConfig->cad.setValue(80);
+    controller.runERG();
+    assert(sample(80)==170);
+    assert(sample(90)==191);
+    assert(sample(-1,400)==191);  // unchanged cadence timestamp
+    rtConfig->setFTMSMode(5);
+    controller.prepareMode();
+    controller.runERG();
+    assert(rtConfig->getTargetIncline()<motor.current); // ERG saw the same 191 W as apps.
+    rtConfig->setFTMSMode(17);
+    controller.prepareMode();
+    ++table.positionEpoch;
+    assert(sample(100)==170);
+    assert(sample(90)==147);
+    spinBLEClient.myBLEDevices[1].isFTMS=true;
+    assert(sample(110)==170);
+    spinBLEClient.myBLEDevices[1].isFTMS=false;
+    assert(sample(80)==170);
+    assert(sample(90)==191);
+    motor.pelotonIsConnected=true;
+    rtConfig->rawBrakePower.setValue(220,PowerSource::Bike);
+    assert(sample(110)==170);
+    motor.pelotonIsConnected=false;
+    assert(sample(80)==170);
+    rtConfig->watts.setSimulate(true);
+    rtConfig->watts.setValue(300);
+    clockMs+=1000;rtConfig->cad.setValue(100);controller.runERG();
+    assert(rtConfig->watts.getValue()==300);
+    return 0;
+  }
+  if(scenario.rfind("pedal_lookup_",0)==0) {
+    const std::string kind=scenario.substr(13);
+    const bool bike=kind=="serial" || kind=="bike";
+    const PowerSource source=bike ? PowerSource::Bike : PowerSource::Meter;
+    setup(150,150);
+    motor.pelotonIsConnected=kind=="serial" || kind=="wired_resistance";
+    spinBLEClient.myBLEDevices[1].isFTMS=kind=="ftms";
+    table.sloped=true;table.cadenceSlope=-24;
+    motor.current=motor.target=table.lookup(150,85);
+    rtConfig->setTargetIncline(motor.current);
+    auto sample=[&](int rpm,int watts) {
+      clockMs+=1000;
+      rtConfig->cad.setValue(rpm);
+      rtConfig->watts.setValue(watts,source);
+      rtConfig->rawBrakePower.setValue(watts,source);
+      controller.prepareMode();
+      step(clockMs,watts,true,false);
+      const auto value=rtConfig->watts.getValueSample();
+      assert(value.source==source && value.value==watts && value.timestamp==clockMs);
+      assert(rtConfig->rawBrakePower.getValue()==watts);
+    };
+    for(int i=0;i<26;++i) sample(85,150);
+    assert(logged("now trusted"));
+    if(kind=="stale") clockMs+=2000;
+    if(kind=="sim_cad") rtConfig->cad.setSimulate(true);
+    rtConfig->watts.setTarget(310);
+    sample(95,170);
+    const bool predict=kind=="meter" || kind=="wired_resistance";
+    assert(controller.isTableSeeking());
+    assert(rtConfig->watts.getTarget()==310);
+    const int expected=table.lookup(predict?275:310,95); // leave 1/4 of the 140 W rise
+    assert(rtConfig->getTargetIncline()==expected);
+    // Measured power has reached the requested watts at the lighter brake.
+    // Do not wind it back up just because the forecast is wearing off.
+    for(int i=0;i<5;++i) sample(95,310);
+    assert(rtConfig->getTargetIncline()==expected);
+    rtConfig->watts.setTarget(340);
+    sample(95,310);
+    assert(rtConfig->getTargetIncline()==table.lookup(340,95));
+    return 0;
+  }
   if(scenario=="source_heat") {
     auto publish=[&](PowerSource source) {
       clockMs+=500;
@@ -283,7 +376,12 @@ int main(int argc,char** argv) {
     const int rpm[]={94,94,98,98,103,104,104,102,100,100,101,101,101,102,99,96,96,97,95,94,94};
     while(clockMs<20000) {
       tick(rpm[(clockMs+10-10000)/1000]);
-      if(clockMs==12000) assert(rtConfig->getTargetIncline()==table.lookup(455,98));
+      // 94 -> 98 RPM in half a second. The initial reduction is capped
+      // without rewriting the 455 W setpoint.
+      if(clockMs==12000) {
+        assert(rtConfig->getTargetIncline()==table.lookup(455-ERG_TABLE_CORRECTION_WATTS,98));
+        assert(rtConfig->watts.getTarget()==455);
+      }
       if(clockMs==15500) assert(std::abs(rtConfig->watts.getValue()-455)<=10);
       if(clockMs>=15500) assert(std::abs(rtConfig->watts.getValue()-455)<=15);
     }
@@ -2185,6 +2283,12 @@ int main(int argc,char** argv) {
 
 
 class TestErgFeedback(unittest.TestCase):
+    def test_predicted_pedal_output_and_erg_lookups(self):
+        subprocess.run([str(self.exe), "pedal_output"], check=True)
+        for kind in ("meter", "wired_resistance", "ftms", "serial", "bike", "stale", "sim_cad"):
+            with self.subTest(kind=kind):
+                subprocess.run([str(self.exe), "pedal_lookup_" + kind], check=True)
+
     def test_table_power_seeks(self):
         for scenario in ("table_power_intervals", "table_power_gates", "table_power_switch"):
             with self.subTest(scenario=scenario):

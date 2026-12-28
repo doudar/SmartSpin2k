@@ -23,7 +23,7 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
         rider_mode="planned", progress=None, sleep=time.sleep, monotonic=time.monotonic,
         homed=True, firmware_position=None, min_watts=50, max_watts=1000, shift_step=1000,
         power_schedule=None, cadence_schedule=None, packet_ingress=False, connection_events=(), power_table=None,
-        control_start_s=0):
+        control_start_s=0, meter_table=None):
     """initial_position is the bike's physical position (0 = minimum stop).
 
     Homed firmware shares that coordinate. Unhomed firmware boots at the
@@ -34,10 +34,13 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
 
     With a power_table export, only CSC crank packets reach the controller.
     The simulated pedal reports stay on the evaluation side of the bridge.
+    A meter_table seeds the same grid for a CPS + CSC ride with normal learning.
     """
     table_power = power_table is not None
     if table_power and (power_schedule is not None or not packet_ingress or firmware_position is not None):
         raise ValueError("Table power needs CSC-only packet ingress, no power schedule or firmware position override")
+    if meter_table is not None and firmware_position is not None:
+        raise ValueError("A saved meter table needs matching physical and firmware positions")
     if control_start_s and (not table_power or not 0 < control_start_s < workout.duration):
         raise ValueError("A pedaling lead-in requires a table ride with a later ERG start")
     if firmware_position is None:
@@ -81,7 +84,7 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
     started = monotonic()
     with Bridge(exe, output/"firmware.log", position=firmware_position, lo=config.min_position,
                 hi=config.max_position, sensitivity=sensitivity, min_watts=min_watts, max_watts=max_watts,
-                shift_step=shift_step, homed=homed, packet_ingress=packet_ingress, power_table=power_table) as bridge:
+                shift_step=shift_step, homed=homed, packet_ingress=packet_ingress, power_table=power_table, meter_table=meter_table) as bridge:
         for stamp in range(0, math.ceil(workout.duration*1000), tick_ms):
             now = stamp/1000
             watts, cue = workout.at(now)
@@ -188,4 +191,6 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
         metadata.update(initial_table=Path(power_table).name, feedback="pTab4Pwr with CSC only",
                         power_evaluation_signal="independent simulated pedal reports")
         metadata["sensor_schedules"]["power"] = None
+    elif meter_table is not None:
+        metadata.update(initial_table=Path(meter_table).name, feedback="power meter with CPS and CSC")
     return np.array(rows), metadata

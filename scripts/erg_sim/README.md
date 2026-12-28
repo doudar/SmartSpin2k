@@ -110,11 +110,16 @@ synthetic CSC crank events from the recorded cadence. Only the controller
 moves the simulated motor. Simulated pedal power is scored independently and
 never sent to firmware. The default CSC rate is an assumption. Use
 `--cadence-period 0.5` or `--cadence-period 1` to try 2 Hz or 1 Hz.
+The `controller_replay` section reports the error between firmware and
+modeled pedals. `modeled_pedal_peaks_first_5s_by_target` groups upward
+steps with a full five-second window. Each entry includes the mean and
+worst independent pedal peaks and what firmware saw at the worst peak.
 
 Run a different workout on this bike using the normal `run` options.
 
 ```sh
 python -m scripts.erg_sim run --profile scripts/erg_sim/profiles/peloton_20261223.json --power-table scripts/erg_sim/profiles/tables/peloton_20261223.ptab --sensitivity 3 --output test/output/table_random_attacks
+python -m scripts.erg_sim run --profile scripts/erg_sim/profiles/peloton_20261223.json --meter-table scripts/erg_sim/profiles/tables/peloton_20261223.ptab --sensitivity 3 --output test/output/meter_random_attacks
 ```
 
 `--power-table` requires a homed profile with matching travel and grid.
@@ -127,21 +132,31 @@ pedal reading and `firmware_power_w` is the table estimate. Both are graded.
 Use `import-ptab` below only to derive a bike curve from a table. Doing that
 with the same table used for feedback would make the validation circular.
 
+`--meter-table` loads the same grid with pTab4Pwr disabled. The simulated
+power meter supplies watts over CPS and cadence arrives over CSC. ERG can
+learn from those readings and uses the forecast only for table lookups.
+The CLI grades the delivered 1 Hz watts. The full trace keeps the continuous
+bike output in `power_w` and the most recent packet in
+`latest_delivered_sensor_power_w`. Both options require homed travel.
+
 ### Test the 1 Hz pedal estimator
 
-Run `python -m scripts.erg_sim.pedals` to score the experimental C++ estimator
+Run `python -m scripts.erg_sim.pedals` to score the firmware's C++ estimator
 on the device's own cadence and live brake position. This replays the original
 device snapshots without a simulated rider or motor. Use `--log ride.txt` to
 regenerate `snapshots.csv` from the matching December device log. Output goes
 to `test/output/predicted_pedals/` and includes `trace.csv` and `validation.json`.
 See the [results and assumptions](../../docs/validation/table-power-2026-12-23.md#can-the-esp32-estimate-pedal-power-at-1-hz).
 
-Keep this estimator separate from the resistance controller. The predictor
-consumes the existing unsmoothed table lookup, the cadence value and its
-original sample timestamp. A new brake position can update the estimate
-between cadence reports. Reset on source, table or homing changes. Stale
-or unsupported input returns `Unavailable`. The production firmware does
-not instantiate the predictor or publish its output.
+With pTab4Pwr, the estimate drives both reported power and ERG feedback.
+The predictor consumes the unsmoothed table lookup and timestamped cadence.
+Live brake position updates the estimate between cadence reports without
+counting an acceleration twice. The standalone replay has one brake sample
+per snapshot. In firmware the brake filter uses elapsed motor sample time.
+Source, table and homing changes clear prediction history. A connected FTMS
+bike, active Peloton serial power or manual simulation bypasses prediction.
+Wired resistance can still protect the motor when standalone pedals provide
+power. The existing heat model and table learning never use predicted watts.
 
 ## Other bikes, unhomed sessions, and travel limits
 

@@ -221,14 +221,14 @@ class TestTableController(unittest.TestCase):
         cls.folder = Path(cls.temp.name)
         cls.exe = build(cls.folder/"native", packet_ingress=True)
 
-    def run_355_step(self, name, cadence, dropouts=()):
+    def run_355_step(self, name, cadence, dropouts=(), period=.25):
         # Synthetic delays and surges exercise events that a one-second
         # recording can't resolve. Observe at 10 Hz without sending pedal data.
         cfg = replace(BikeConfig(**PROFILE["bike"]), sample_period_s=.1, noise_w=0)
         workout = Workout([Segment(12, 135, 135), Segment(24, 355, 355), Segment(14, 135, 135)])
         return run(workout, cfg, self.exe, self.folder/name, packet_ingress=True, power_table=TABLE,
                    initial_position=12000, sensitivity=3, shift_step=1200, cadence_trace=np.asarray(cadence),
-                   cadence_schedule=SensorSchedule(.25, dropouts=dropouts))
+                   cadence_schedule=SensorSchedule(period, dropouts=dropouts))
 
     def test_csc_dropout_ends_seek_even_while_table_watts_keep_changing(self):
         trace, meta = self.run_355_step("drop", [[0, 85], [12, 85], [14, 98], [19, 98], [40, 85]],
@@ -243,16 +243,39 @@ class TestTableController(unittest.TestCase):
         self.assertLess(trace[(t >= 17) & (t < 19), 6].min(), stale[-1, 6])
         self.assertAlmostEqual(trace[(t >= 21) & (t < 26), 13].mean(), 355, delta=15)
 
-    def test_cadence_surge_releases_high_side_seek_and_reduces_resistance(self):
+    def test_rising_cadence_lightens_brake_before_reaching_target(self):
         trace, _ = self.run_355_step("surge", [[0, 85], [13.5, 85], [14.5, 105], [21, 105],
                                                [26, 99], [35, 100], [40, 85]])
-        spike = int(np.argmax(trace[:, 13]))
-        self.assertGreater(trace[spike, 13], 375)
-        self.assertTrue(trace[spike-1, 8])
-        self.assertFalse(trace[spike+1, 8])
-        self.assertLess(trace[spike+1, 6], trace[spike-1, 4])
-        self.assertLess(trace[spike+8, 4], trace[spike-1, 4])
+        effort = trace[(trace[:, 1] == 355) & (trace[:, 0] < 20)]
+        early = (effort[1:, 13] < 355) & (effort[1:, 14] > 85) & (effort[1:, 8] > 0)
+        self.assertTrue((np.diff(effort[:, 6])[early] < -300).any())
+        self.assertLessEqual(effort[:, 13].max(), 375)
+        self.assertAlmostEqual(trace[(trace[:, 0] >= 21) & (trace[:, 0] < 26), 13].mean(), 355, delta=15)
         self.assertAlmostEqual(trace[-1, 13], 135, delta=10)
+
+    def test_cadence_surge_releases_high_side_seek_and_reduces_resistance(self):
+        for period, rpm in [(1, 105), (.25, 115)]:
+            with self.subTest(period=period, rpm=rpm):
+                trace, _ = self.run_355_step(f"surge-{period}", [[0, 85], [13.5, 85], [14.5, rpm],
+                                             [21, rpm], [26, 99], [35, 100], [40, 85]], period=period)
+                # Stop at the first crossing. Pedal inertia can keep reported
+                # watts rising after the controller has already released.
+                crossings = np.flatnonzero(trace[:, 13] > 375)
+                self.assertGreater(len(crossings), 0)
+                spike = int(crossings[0])
+                self.assertTrue(trace[spike-1, 8])
+                self.assertFalse(trace[spike+1, 8])
+                self.assertLess(trace[spike+1, 6], trace[spike-1, 4])
+                self.assertLess(trace[spike+8, 4], trace[spike-1, 4])
+                self.assertAlmostEqual(trace[-1, 13], 135, delta=10)
+
+    def test_steady_cadence_lands_at_the_requested_table_watts(self):
+        trace, _ = self.run_355_step("steady", [[0, 95], [50, 95]], period=1)
+        # Steady-state firmware watts test the internal consistency of the
+        # table. The independent bike model has its own calibration.
+        hold = trace[(trace[:, 0] >= 22) & (trace[:, 0] < 35)]
+        self.assertLessEqual(np.max(np.abs(hold[:, 13]-355)), 2)
+        np.testing.assert_array_equal(hold[:, 9], 355)
 
     def test_full_csc_only_erg_replay(self):
         data, events = load_table_reference(REFERENCE)
@@ -279,6 +302,48 @@ class TestTableController(unittest.TestCase):
         self.assertEqual(high["samples"], 358)
         self.assertAlmostEqual(high["mean_pedals_w"], 366.27, delta=15)
 
+    def test_one_hz_repeated_rises_at_the_pedals(self):
+        data, events = load_table_reference(REFERENCE)
+        scores, meta = replay(data, events, PROFILE, TABLE, self.exe, self.folder/"ride-1hz", cadence_period=1)
+        self.assertEqual(meta["sensor_counts"]["power"]["delivered"], 0)
+        high = scores["modeled_pedal_peaks_first_5s_by_target"]["355"]
+        self.assertEqual(high["efforts"], 15)
+        # The same ride without the estimator averaged 431 W and peaked at
+        # 525 W. Grade the independent pedals, including the transient.
+        self.assertLess(high["mean_peak_w"], 400)
+        self.assertLess(high["worst_peak_w"], 470)
+        self.assertLess(scores["firmware_minus_modeled_pedals_first_5s"]["mae_w"], 23)
+        self.assertLess(scores["modeled_pedals_minus_target"]["mae_w"], 12.3)
+        self.assertAlmostEqual(scores["erg_after_5s_by_target"]["355"]["mean_pedals_w"], 355, delta=15)
+
+    def test_meter_lookups_across_five_accelerations(self):
+        # An independent CPS meter supplies every watt. Let it establish
+        # confidence in the saved table before the first increase.
+        cfg = replace(BikeConfig(**PROFILE["bike"]), noise_w=0)
+        workout = Workout([Segment(90, 135, 135)] + [Segment(35, 355, 355), Segment(35, 135, 135)]*5)
+        cadence = [[0, 82]]
+        starts = np.arange(5)*70+90
+        for start, rise in zip(starts, (8, 11, 14, 17, 20)):
+            cadence.extend([[start-.5, 82], [start+1, 82+.4*rise], [start+3, 82+rise], [start+6, 84+rise],
+                            [start+12, 82+.75*rise], [start+34.5, 82+.7*rise], [start+41, 82]])
+        trace, meta = run(workout, cfg, self.exe, self.folder/"meter", packet_ingress=True, meter_table=TABLE,
+                          initial_position=11500, sensitivity=3, shift_step=1200, cadence_trace=np.asarray(cadence),
+                          power_schedule=SensorSchedule(1), cadence_schedule=SensorSchedule(1))
+        self.assertEqual(meta["sensor_counts"]["power"]["delivered"], 440)
+        self.assertEqual(meta["packet_ingress_evidence"]["final_power_w"], trace[-1, 14])
+        self.assertEqual(trace[0, 7], 99)
+        peaks = []
+        for start in starts:
+            effort = trace[(trace[:, 0] >= start) & (trace[:, 0] < start+35)]
+            age = effort[:, 0]-start
+            self.assertTrue(effort[age < 5, 8].any())
+            np.testing.assert_array_equal(effort[:, 9], 355)
+            peaks.append(effort[age < 7, 2].max())
+            self.assertLess(np.abs(effort[(age >= 10) & (age < 12), 2]-355).min(), 10)
+            self.assertLess(np.abs(effort[age >= 12, 2]-355).mean(), 8)
+        self.assertLess(np.mean(peaks), 415)
+        self.assertLess(max(peaks), 460)
+
     def test_power_is_an_independent_observer(self):
         config = BikeConfig(**PROFILE["bike"])
         workout = Workout([Segment(30, 135, 135, 85), Segment(30, 355, 355, 100), Segment(30, 135, 135, 85)])
@@ -302,6 +367,8 @@ class TestTableController(unittest.TestCase):
             bridge(homed=False)
         with self.assertRaisesRegex(ValueError, "HMax"):
             bridge(hi=29725)
+        with self.assertRaisesRegex(ValueError, "either"):
+            bridge(hi=29271, meter_table=TABLE)
         with bridge(hi=29271) as device:
             self.assertEqual(device.power_table()["cells"][:2], [[-32768, 0], [938, 4]])
             for reconnect in (False, True):

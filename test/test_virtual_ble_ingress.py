@@ -42,6 +42,7 @@ SS2K*ss2k=&controller;
 int main(){
  userConfig->setPowerCorrectionFactor(1); initializeVirtualBle();
  assert(spinBLEClient.connectedPM);
+ assert(spinBLEClient.myBLEDevices[0].isFTMS);
  assert(!injectVirtualBle("2a63",{0}));
  assert(!injectVirtualBle("2a5b",{2,1}));
  assert(!injectVirtualBle("2ad2",{0x44,0}));
@@ -72,6 +73,7 @@ int main(){
  // Disconnect must clear queued packets, so reconnect cannot consume old samples.
  injectVirtualBle("2a63",{0,0,240,0});
  disconnectVirtualBle();assert(!spinBLEClient.connectedPM);
+ assert(!spinBLEClient.myBLEDevices[0].isFTMS);
  assert(!injectVirtualBle("2a63",{0,0,250,0}));pollVirtualBle();
  assert(rtConfig->watts.value()==0);
  initializeVirtualBle(); clockMs+=1000;
@@ -79,6 +81,7 @@ int main(){
  assert(rtConfig->watts.value()==210);assert(rtConfig->cad.value()==90);
  clockMs+=5001;pollVirtualBle();assert(!NimBLEDevice::client.isConnected());
  virtualBleConnect("cps_csc");
+ assert(!spinBLEClient.myBLEDevices[0].isFTMS);
  assert(!virtualBleNotify(0x2ad2,{0x44,0,0,0,180,0,210,0}));
  assert(virtualBleNotify(0x2a63,{0,0,201,0}));pollVirtualBle();
  assert(rtConfig->watts.getValue()==201);

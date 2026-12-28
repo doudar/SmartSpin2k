@@ -10,6 +10,7 @@
 #include "ERG_Mode_Settings.h"
 #include "SmartSpin_parameters.h"
 #include "ERG_Mode_Utils.h"
+#include "PredictedPedals.h"
 
 #define ERG_MODE_LOG_CSV_TAG "ERG_Mode_CSV"
 #define ERG_MODE_LOG_TAG     "ERG_Mode"
@@ -31,6 +32,7 @@ class ErgMode {
   void _writeLog(float currentIncline, float newIncline, int currentSetPoint, int newSetPoint, int currentWatts, int newWatts, int currentCadence, int newCadence);
   bool isTableSeeking() const { return tableSeekState != TableSeekState::INACTIVE; }
   void resetTableConfidence() {
+    pedals.reset();
     tableConfidence.reset();
     tableSeekState               = TableSeekState::INACTIVE;
     tableSeekDropCadence         = false;
@@ -62,6 +64,11 @@ class ErgMode {
   }
 
  private:
+  using PedalModel = PredictedPedals<MAX_ESTIMATED_POWER_WATTS, ERG_FEEDBACK_MAX_AGE_MS>;
+  PedalModel pedals;
+  uint32_t pedalEpoch = 0;
+  int _brakeTarget(int watts, int rise = 0) const;
+
   enum class TableSeekState : uint8_t {
     INACTIVE,
     MOVING,
@@ -77,6 +84,7 @@ class ErgMode {
   TableSeekState tableSeekState          = TableSeekState::INACTIVE;
   int tableSeekTargetWatts               = 0;
   bool tableSeekHadHighTarget             = false;
+  int8_t tableSeekReduction               = 0;
   int tableSeekCadence                   = 0;
   int tableSeekLastWatts                 = INT32_MIN;
   int tableSeekStableMatches             = 0;

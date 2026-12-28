@@ -80,6 +80,27 @@ def recorded_workout(events, duration):
     return Workout(segments), start
 
 
+def rise_peaks(trace, events):
+    """One independent pedal peak per upward step with a full five-second window."""
+    groups = {}
+    for i in range(1, len(events)):
+        start, target = events[i]
+        if not 0 < events[i-1, 1] < target or (i+1 < len(events) and events[i+1, 0] < start+5):
+            continue
+        left, right = np.searchsorted(trace[:, 0], [start, start+5])
+        window = trace[left:right]
+        if len(window) != 5 or not np.all(window[:, 1] == target):
+            continue
+        groups.setdefault(str(int(target)), []).append(window[np.argmax(window[:, 2])])
+    scores = {}
+    for target, peaks in groups.items():
+        worst = max(peaks, key=lambda row: row[2])
+        scores[target] = {"efforts": len(peaks), "mean_peak_w": float(np.mean([row[2] for row in peaks])),
+                          "worst_peak_w": float(worst[2]), "time_s": int(worst[0]), "firmware_at_peak_w": float(worst[13]),
+                          "cadence_at_peak_rpm": float(worst[3]), "firmware_cadence_at_peak_rpm": float(worst[14])}
+    return scores
+
+
 def replay(data, events, profile, table, exe, output, *, sensitivity=3, cadence_period=.25):
     """Drive firmware with logged targets and synthetic crank events, including the pedaling lead-in."""
     workout, start = recorded_workout(events, len(data))
@@ -99,6 +120,9 @@ def replay(data, events, profile, table, exe, output, *, sensitivity=3, cadence_
               "segments": len(workout.segments)-int(start > 0),
               "firmware_minus_smarttest": metrics(section[:, 6], trace[:, 13]),
               "firmware_minus_smarttest_first_5s": metrics(section[changing, 6], trace[changing, 13]),
+              "firmware_minus_modeled_pedals": metrics(trace[:, 2], trace[:, 13]),
+              "firmware_minus_modeled_pedals_first_5s": metrics(trace[changing, 2], trace[changing, 13]),
+              "modeled_pedal_peaks_first_5s_by_target": rise_peaks(trace, events),
               "modeled_pedals_minus_assioma": metrics(section[:, 1], trace[:, 2]),
               "firmware_minus_target": metrics(trace[:, 1], trace[:, 13]),
               "modeled_pedals_minus_target": metrics(trace[:, 1], trace[:, 2]),

@@ -447,7 +447,7 @@ The primary accelerated ride comparison is `python -m scripts.erg_sim.compare --
 
 `python -m scripts.erg_sim table-ride` replays the December Peloton ride from `test/data/table_power_20261223.csv` with the matching sparse app export. Firmware receives CSC crank packets and FTMS targets only. Keep Assioma watts independent for fitting and scoring, preserve missing readings and empty table cells, and keep these checks in `test_erg_simulator*.py` for the native hook. See `docs/validation/table-power-2026-12-23.md`.
 
-`python -m scripts.erg_sim.pedals` evaluates `PredictedPedals.h` using the original 1 Hz device snapshots. This experimental output is for reporting only. Keep ERG, heat and learning independent of the estimate.
+`python -m scripts.erg_sim.pedals` evaluates `PredictedPedals.h` on the original 1 Hz snapshots. Use `table-ride --cadence-period 1` to test closed-loop table power and `run --meter-table <export>` for a saved table with independent power packets. A connected FTMS bike or active wired Peloton power disables pedal prediction. Wired resistance alone does not.
 
 `scripts/erg_sim/` runs a fitted Python rider/bike through a native bridge compiling production ERG, table learning, motor dispatch and endstop search. Install its `requirements.txt`, then `python -m scripts.erg_sim run --ftp 305` or `python -B -m unittest discover -s test -p test_erg_simulator.py`. The regression runs the complete supplied `Random_Attacks.zwo` and saves grades plus overlaid power/cadence/workout charts under `test/output/erg_regression/`. The bike receives only motor pulses; feedback is sampled power/cadence/load. `--speed 0/1/20` selects unlimited/real/20x wall pacing without changing simulated time. Keep the chronological plant holdout distinct from closed-loop controller accuracy; torque/backlash and unobserved operating ranges are not hardware-calibrated. See `scripts/erg_sim/README.md`.
 
@@ -474,7 +474,7 @@ Controller/helper tuning constants live in categorized sections in `include/ERG_
 - Calls `computeErg()` when FTMS mode is target power and a power meter or simulation is active.
 - Periodically updates stepper min/max from power table.
 - Handles power-table reset flag.
-- If `pTab4Pwr` is true, estimates watts from cadence and current stepper position using `PowerTable::lookupWatts()`.
+- With `pTab4Pwr`, `PredictedPedals` combines the live inverse table lookup with brake lag and signed crank acceleration for reporting and ERG feedback. Use the cadence value timestamp, never the loop clock, for crank energy. Keep heat and table learning independent of predicted watts. Standalone meter watts remain measured throughout.
 
 `computeErg()`:
 
@@ -492,7 +492,7 @@ Controller/helper tuning constants live in categorized sections in `include/ERG_
 `_setPointChangeState()`:
 
 - Chooses increasing/decreasing mode.
-- With `pTab4Pwr`, a homed, supported table can seek directly once table watts and cadence are fresh. Follow the same temperature-corrected surface that produces estimated watts. Smoothed table watts cannot validate meter confidence or predict a crossing during the seek.
+- With `pTab4Pwr`, a homed, supported table can seek directly once table watts and cadence are fresh. Both table power and standalone pedals can reduce the brake lookup during acceleration using up to two seconds of cadence projection. Preserve the requested target and safety crossings in pedal watts. Table estimates cannot validate meter confidence. Ignore the position offset from a temporary reduction when retargeting.
 - With independent power, use a trusted direct forward lookup, otherwise a relative forward-table correction. The older watt/cadence-offset seek is only a fallback when the relative lookup cannot establish a useful direction.
 - Rejects table results that move the wrong way or become negative while homed.
 - During requested high-power intervals (> `HIGH_GAIN_WATTS`, 400 W) and their immediate recovery, reject either sign of a seek offset unless the source is inside global measured bounds and has local equal-torque support in every contributing forward row. A supported source can extend an extrapolated constrained curve only after a stationary acquisition window; a conservative offset may shorten the move without that extra window. `_observeOffsetSettlement()` tracks motion/cadence even while confidence scoring is paused for a seek/wait, including target-change cancellation. Active seek amendments retain high-target history into cancellation/recovery. Ordinary low-only requests keep their previous offset behavior.
