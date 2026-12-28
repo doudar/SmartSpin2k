@@ -44,6 +44,7 @@ inline unsigned long millis() { return clockMs; }
         "void PowerBuffer::set(", "void PowerBuffer::clearSamples(", "void PowerBuffer::reset(", "int PowerBuffer::getReadings(",
         "void PowerTable::processPowerValue(", "void PowerTable::newEntry(", "void PowerTable::setStepperMinMax(",
         "void PowerTable::clearRuntime(", "bool PowerTable::reset("))
+    gearing = (root/"src/VirtualGearing.cpp").read_text(encoding="utf-8")
     stepper = (root/"src/Stepper.cpp").read_text(encoding="utf-8")
     homing = "static int lastHomingSgThreshold=0;\n" + '\n'.join(function(stepper, signature) for signature in (
         "static int getScaledHomingSensitivity(", "static HomingSgBaseline getHomingSgBaseline(", "bool SS2K::_findEndStop("))
@@ -62,6 +63,7 @@ inline unsigned long millis() { return clockMs; }
         flags = ["-DSS2K_PACKET_INGRESS", *ble.get("flags", [])]
     cpp = folder/"erg_bridge.cpp"
     cpp.write_text(template.replace("/* PRODUCTION_ERG */", source).replace("/* PRODUCTION_TABLE */", table)
+                   .replace("/* PRODUCTION_TABLE_MODE */", function(gearing, "bool SS2K::usePowerTableForPower()"))
                    .replace("/* PRODUCTION_STEPPER */", function(stepper, "void SS2K::moveStepper("))
                    .replace("/* PRODUCTION_HOMING */", homing), encoding="utf-8")
     exe = folder/"erg_bridge.exe"
@@ -73,7 +75,10 @@ inline unsigned long millis() { return clockMs; }
 
 class Bridge:
     def __init__(self, exe, log, position=7433, lo=0, hi=24482, speed=3500, sensitivity=5, min_watts=50,
-                 max_watts=2000, shift_step=1000, homed=True, packet_ingress=False):
+                 max_watts=2000, shift_step=1000, homed=True, packet_ingress=False, power_table=None):
+        self.table_power = power_table is not None
+        if self.table_power and not (packet_ingress and homed and lo == 0 and lo <= position <= hi):
+            raise ValueError("Table power requires packet ingress and homed travel from zero")
         self.packet_ingress = packet_ingress
         self.log = Path(log).open("w", encoding="utf-8")
         self.process = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -81,9 +86,15 @@ class Bridge:
         self.now_ms = 1000
         try:
             # lo/hi are saved homing limits; unhomed sessions ignore them.
-            if self.exchange(f"I {round(position)} {round(lo)} {round(hi)} {speed} {sensitivity} {min_watts} "
-                             f"{max_watts} {shift_step} {int(homed)}") != ["I", "1"]:
+            init = (f"I {round(position)} {round(lo)} {round(hi)} {speed} {sensitivity} {min_watts} "
+                    f"{max_watts} {shift_step} {int(homed)}")
+            reply = self.exchange(init + (" 1" if self.table_power else ""))
+            if reply[:2] != ["I", "1"] or len(reply) != (3 if self.table_power else 2):
                 raise RuntimeError("Bridge protocol version mismatch")
+            if self.table_power:
+                from .bikes import firmware_snapshot
+                self.initial_table = firmware_snapshot(power_table, self.power_table(), hi, int(reply[2]))
+                self.load_power_table(self.initial_table)
             if packet_ingress:
                 self.control(bytes([0]))
                 self.control(bytes([7]))
@@ -123,10 +134,12 @@ class Bridge:
             watts = cadence = mask = 0
             target = -1
         row = self.exchange(f"T {now_ms} {round(watts)} {round(cadence)} {mask} {target} {load}" + (f" {int(resistance)}" if resistance >= 0 else ""))
-        if row[0] != "T" or len(row) != 9:
+        if row[0] != "T" or len(row) != (12 if self.table_power else 9):
             raise RuntimeError(f"Malformed bridge reply: {row}")
+        if self.table_power:
+            self.table_watts, self.table_cadence, self.flywheel_f = map(float, row[9:])
         self.now_ms = now_ms
-        return tuple(map(int, row[1:]))
+        return tuple(map(int, row[1:9]))
 
     def home(self, bike, forward=False, cadence=0):
         now = 0

@@ -7,6 +7,7 @@ export has no reading weights), so the surface is a plausible plant shape, not
 a measured identification of every operating point.
 """
 
+import csv
 import hashlib
 from pathlib import Path
 import re
@@ -15,20 +16,30 @@ TABLE_DIVISOR = 10
 
 
 def load_ptab(path):
-    lines = [line.strip() for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    """Read a companion-app export, retaining the column of every blank cell."""
+    lines = [line.strip() for line in Path(path).read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     metadata = {}
     for line in lines:
         if line.startswith("#"):
             metadata.update(re.findall(r"(\w+)=(-?\d+)", line))
-    header = next(i for i, line in enumerate(lines) if line.startswith("Cadence/Power"))
-    watts = [int(cell.rstrip("Ww")) for cell in lines[header].split(",")[1:]]
+    rows = list(csv.reader(line for line in lines if not line.startswith("#")))
+    if len(rows) < 2 or rows[0][0] != "Cadence/Power":
+        raise ValueError(f"{path}: expected Cadence/Power header and cadence rows")
+    watts = [int(cell.rstrip("Ww")) for cell in rows[0][1:]]
+    # Some app versions label the old 38-column grid over *uniform* 30-cell
+    # firmware rows. No data may be discarded or shifted to make a row fit.
+    if watts == list(range(0, 1140, 30)) and all(len(row) == 31 for row in rows[1:]):
+        watts = watts[:30]
+    if not watts or sorted(set(watts)) != watts:
+        raise ValueError(f"{path}: expected increasing watt labels")
     cadences, positions = [], []
-    for line in lines[header+1:]:
-        cells = line.split(",")
-        cadences.append(int(re.sub(r"\D", "", cells[0])))
-        positions.append([int(cell)*TABLE_DIVISOR for cell in cells[1:]])
-    if any(len(row) != len(watts) or any(not cell for cell in row) for row in positions):
-        raise ValueError(f"{path}: every row needs one position per watt column")
+    for cells in rows[1:]:
+        if len(cells) != len(watts)+1 or not re.fullmatch(r"\d+RPM", cells[0], re.I):
+            raise ValueError(f"{path}: expected one cell per watt column and an RPM label")
+        cadences.append(int(cells[0][:-3]))
+        positions.append([int(cell)*TABLE_DIVISOR if cell.strip() else None for cell in cells[1:]])
+    if sorted(set(cadences)) != cadences or not any(p is not None for row in positions for p in row):
+        raise ValueError(f"{path}: expected increasing cadence rows and at least one position")
     return {"metadata": {k: int(v) for k, v in metadata.items()}, "watts": watts, "cadences": cadences, "positions": positions}
 
 
@@ -38,7 +49,7 @@ def travel_max(table, hmax=None):
     Some exports record HMax in stored (divided) units; recognize that when the
     table's clamp plateau equals HMax x TABLE_DIVISOR.
     """
-    table_max = max(max(row) for row in table["positions"])
+    table_max = max(p for row in table["positions"] for p in row if p is not None)
     if hmax is not None:
         return hmax, "explicit"
     saved = table["metadata"].get("HMax")
@@ -47,6 +58,23 @@ def travel_max(table, hmax=None):
     if saved*TABLE_DIVISOR == table_max and saved < table_max/2:
         return table_max, f"HMax={saved} interpreted as stored units (x{TABLE_DIVISOR}); it equals the table clamp"
     return saved, "HMax metadata"
+
+
+def firmware_snapshot(path, grid, maximum, import_readings):
+    """Restore exported positions with the same weights as a 0x27 row write.
+
+    An export contains no reading counts. Never derive missing cells from the
+    simulated bike or use its interpolated surface as a saved table.
+    """
+    table = load_ptab(path)
+    if ("HMax" not in table["metadata"] or travel_max(table)[0] != maximum or
+            table["watts"] != [i*grid["watt_increment"] for i in range(grid["columns"])] or
+            table["cadences"] != [grid["cadence_min"]+i*grid["cadence_increment"] for i in range(grid["rows"])] or
+            grid["position_divisor"] != TABLE_DIVISOR):
+        raise ValueError("Export must match the firmware grid and calibrated HMax")
+    cells = [[-32768, 0] if p is None else [p//TABLE_DIVISOR, import_readings]
+             for row in table["positions"] for p in row]
+    return dict(grid, cells=cells, quality=sum(n for _, n in cells))
 
 
 def profile_from_ptab(path, base_profile, hmax=None, name=None):

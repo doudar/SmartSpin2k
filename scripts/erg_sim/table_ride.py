@@ -1,0 +1,142 @@
+"""Independent pedal calibration and CSC-only replay of a table-powered ride."""
+
+import json
+
+import numpy as np
+
+from .bikes import load_ptab, travel_max
+from .bridge import build
+from .calibrate import fit_pedals, metrics, predict_reference, stable_motion
+from .model import BikeConfig
+from .reference import import_table_reference, load_table_reference
+from .runner import run
+from .sampling import SensorSchedule
+from .workout import Segment, Workout
+
+
+def by_target(data, pedals, table):
+    """Keep the same available seconds for comparisons of recorded and replayed power."""
+    target = data[:, 5]
+    eligible = (target > 0) & (data[:, 9] >= 5) & np.isfinite(data[:, 1])
+    stable = stable_motion(data)
+    interval = np.cumsum(np.r_[True, np.diff(target) != 0])
+    scores = {}
+    for watts in np.unique(target[eligible]):
+        use = eligible & (target == watts)
+        if use.sum() < 100:
+            continue
+        still = use & stable
+        groups = np.unique(interval[use])
+        bias = [np.mean((table-pedals)[use & (interval == i)]) for i in groups]
+        scores[str(int(watts))] = dict(metrics(pedals[use], table[use]),
+                                       mean_pedals_w=float(pedals[use].mean()), mean_table_w=float(table[use].mean()),
+                                       efforts=len(groups), efforts_reading_low=int(np.sum(np.asarray(bias) < 0)),
+                                       stable_motion=metrics(pedals[still], table[still]))
+    return scores
+
+
+def ride_metrics(data):
+    """Compare simultaneous readings. Target tracking and meter agreement differ."""
+    pedal, target, smart, age = data[:, 1], data[:, 5], data[:, 6], data[:, 9]
+    paired = np.isfinite(pedal) & np.isfinite(smart)
+    erg = target > 0
+    settled = erg & (age >= 5) & paired
+    starts = np.flatnonzero(np.r_[True, np.diff(target) != 0])
+    change = np.repeat(np.diff(target[starts], prepend=0), np.diff(np.r_[starts, len(target)]))
+    large_steps = erg & (age < 5) & (target-change > 0) & (np.abs(change) == 220)
+    peak = int(np.nanargmax(np.abs(smart-pedal)))
+
+    def compare(mask):
+        return metrics(pedal[mask], smart[mask])
+
+    return {
+        "recorded_seconds": len(data), "missing_pedal_seconds": int((~paired).sum()),
+        "paired_mean_w": {"pedals": float(pedal[paired].mean()), "table": float(smart[paired].mean())},
+        "table_minus_pedals": compare(paired),
+        "largest_gap": {"time_s": int(data[peak, 0]), "table_w": float(smart[peak]), "pedal_w": float(pedal[peak]),
+                        "target_w": float(target[peak]), "target_age_s": float(age[peak])},
+        "erg_first_5s": compare(erg & (age < 5)),
+        "erg_first_5s_of_220w_steps": compare(large_steps),
+        "erg_after_5s": compare(settled),
+        "erg_after_5s_by_target": by_target(data, pedal, smart),
+        "table_minus_target_after_5s": metrics(target[settled], smart[settled]),
+        "pedals_minus_target_after_5s": metrics(target[settled], pedal[settled]),
+    }
+
+
+def recorded_workout(events, duration):
+    """Preserve the log's FTMS timing, including targets shorter than one second."""
+    active = np.flatnonzero((events[:, 1] > 0) & (events[:, 0] >= 0) & (events[:, 0] < duration))
+    if not len(active):
+        raise ValueError("No recorded ERG section")
+    first = active[0]
+    start = float(events[first, 0])
+    end = next((t for t, w in events[first:] if w == 0 or t >= duration), duration)
+    stop = min(float(end), duration)
+    targets = events[(events[:, 0] >= start) & (events[:, 0] < stop)]
+    segments = [Segment(start, 0, 0)] if start else []
+    for (time, watts), until in zip(targets, np.r_[targets[1:, 0], stop]):
+        segments.append(Segment(float(until-time), int(watts), int(watts)))
+    return Workout(segments), start
+
+
+def replay(data, events, profile, table, exe, output, *, sensitivity=3, cadence_period=.25):
+    """Drive firmware with logged targets and synthetic crank events, including the pedaling lead-in."""
+    workout, start = recorded_workout(events, len(data))
+    config = BikeConfig(**profile["bike"])
+    config.noise_w = 0  # Compare predicted response, without drawing an extra meter noise trace.
+    trace, metadata = run(workout, config, exe, output, packet_ingress=True, power_table=table,
+                          cadence_trace=data[:, [0, 2]], cadence_schedule=SensorSchedule(cadence_period), control_start_s=start,
+                          initial_position=profile["start_position"], sensitivity=sensitivity, shift_step=1200)
+    section = data[(data[:, 0] >= start) & (data[:, 0] < workout.duration)]
+    trace = trace[trace[:, 0] >= start]
+    if not np.array_equal(section[:, [0, 5]], trace[:, :2]) or not len(section):
+        raise ValueError("Replay times and targets must match the recorded one-second reports")
+    heat = np.abs(trace[:, 15]-section[:, 8])
+    heat = heat[np.isfinite(heat)]
+    changing = section[:, 9] < 5
+    scores = {"duration_s": round(workout.duration-start, 3), "start_s": start,
+              "segments": len(workout.segments)-int(start > 0),
+              "firmware_minus_smarttest": metrics(section[:, 6], trace[:, 13]),
+              "firmware_minus_smarttest_first_5s": metrics(section[changing, 6], trace[changing, 13]),
+              "modeled_pedals_minus_assioma": metrics(section[:, 1], trace[:, 2]),
+              "firmware_minus_target": metrics(trace[:, 1], trace[:, 13]),
+              "modeled_pedals_minus_target": metrics(trace[:, 1], trace[:, 2]),
+              "erg_after_5s_by_target": by_target(section, trace[:, 2], trace[:, 13]),
+              "position_mae_steps": float(np.mean(np.abs(trace[:, 4]-section[:, 3]))),
+              "estimated_flywheel_mae_f": float(heat.mean()) if len(heat) else None}
+    return scores, metadata
+
+
+def validate_ride(args):
+    reference = args.reference
+    alignment = None
+    if args.log:
+        reference = args.output/"reference.csv"
+        alignment = import_table_reference(args.log, args.csv, reference)
+    data, events = load_table_reference(reference)
+    if args.refit or args.log:
+        maximum, _ = travel_max(load_ptab(args.table))
+        profile = fit_pedals(data, maximum)
+        if alignment:
+            profile["alignment"] = alignment
+        (args.output/"profile.json").write_text(json.dumps(profile, indent=2, allow_nan=False)+"\n", encoding="utf-8")
+    else:
+        profile = json.loads(args.profile.read_text(encoding="utf-8"))
+
+    split = profile["identification"]["training_end_s"]
+    holdout = (data[:, 0] >= split) & (data[:, 2] >= 40)
+    pred, baseline = [predict_reference(data, BikeConfig(**profile[key]), measured_start=False)
+                      for key in ("bike", "lag_only_bike")]
+    scores, metadata = replay(data, events, profile, args.table, build(args.output/"native", packet_ingress=True),
+                              args.output, sensitivity=args.sensitivity, cadence_period=args.cadence_period)
+    report = {"recording": ride_metrics(data), "alignment": profile.get("alignment"),
+              "training_end_s": split,
+              "plant_holdout": metrics(data[holdout, 1], pred[holdout]),
+              "lag_only_holdout": metrics(data[holdout, 1], baseline[holdout]),
+              "controller_replay": scores, "simulation": metadata}
+    (args.output/"validation.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n", encoding="utf-8")
+    if not args.no_plot:
+        from .report import plot_table_ride
+        plot_table_ride(args.output, data, pred, baseline, split)
+    return report

@@ -93,7 +93,7 @@ struct SS2K {
   bool externalControl = false, syncMode = false, pelotonIsConnected = false, homingFallback = false;
   int32_t getCurrentPosition() { return currentPosition; }
   int32_t getTargetPosition() { return targetPosition; }
-  bool usePowerTableForPower() { return false; }
+  bool usePowerTableForPower() const;
   bool stepperSafetyReady() { return true; }
   int32_t simulationTargetPosition() { return targetPosition; }
   // Local SIM gearing is covered by test_gearing_integration.py. This adapter
@@ -136,6 +136,7 @@ struct HomingSgBaseline { int threshold; int sensitivity; };
 /* VIRTUAL_FTMS_IMPLEMENTATION */
 #endif
 
+/* PRODUCTION_TABLE_MODE */
 /* PRODUCTION_TABLE */
 /* PRODUCTION_ERG */
 /* PRODUCTION_STEPPER */
@@ -155,14 +156,19 @@ void delay(int ms) {
 
 int main() {
   std::string line;
-  bool initialized = false, rideStarted = false, tableImported = false;
+  bool initialized = false, rideStarted = false, tableImported = false, tablePower = false;
   while (std::getline(std::cin, line)) {
     std::istringstream input(line);
     char op; input >> op;
     if (op == 'I') {
       int pos, lo, hi, speed, minWatts, maxWatts, shiftStep, homed; double sensitivity;
       if (initialized || !(input >> pos >> lo >> hi >> speed >> sensitivity >> minWatts >> maxWatts >> shiftStep >> homed)) return 2;
+      // Older bridge clients omit the optional saved-table mode.
+      input >> std::ws;
+      if (!input.eof() && !(input >> tablePower)) return 2;
+      if (tablePower && (!homed || lo != 0 || pos < lo || pos > hi)) return 2;
       initialized = true;
+      userConfig->setPTab4Pwr(tablePower);
       userConfig->setERGSensitivity(sensitivity); userConfig->setStepperSpeed(speed);
       userConfig->setShiftStep(shiftStep); userConfig->setMinWatts(minWatts); userConfig->setMaxWatts(maxWatts);
       userConfig->setStepperDir(false);
@@ -176,23 +182,30 @@ int main() {
         userConfig->setHMin(INT32_MIN); userConfig->setHMax(INT32_MIN);
         rtConfig->setMinStep(INT32_MIN); rtConfig->setMaxStep(INT32_MIN); rtConfig->setHomed(false);
       }
-      rtConfig->setFTMSMode(FitnessMachineControlPointProcedure::SetTargetPower);
+      // During a saved-table ride's lead-in the rider is already pedaling.
+      // Hold the start position until the first real FTMS target selects ERG.
+      rtConfig->setFTMSMode(tablePower ? FitnessMachineControlPointProcedure::SetIndoorBikeSimulationParameters
+                                        : FitnessMachineControlPointProcedure::SetTargetPower);
       motor.setCurrentPosition(pos); motor.speed = speed;
       ss2k->currentPosition = ss2k->targetPosition = pos;
       rtConfig->setTargetIncline(pos);
       table.clearRuntime();
 #ifdef SS2K_PACKET_INGRESS
       userConfig->setPowerCorrectionFactor(1);
-      virtualBleConnect("cps_csc");
+      virtualBleConnect(tablePower ? "csc" : "cps_csc");
+#else
+      if (tablePower) return 2;
 #endif
-      std::cout << "I 1\n" << std::flush;
+      std::cout << "I 1";
+      if (tablePower) std::cout << ' ' << MINIMUM_RELIABLE_POSITIONS + 1;  // BLE_powerTableData write policy.
+      std::cout << '\n' << std::flush;
     } else if (!initialized) return 2;
 #ifdef SS2K_PACKET_INGRESS
     else if (op == 'X') {
       disconnectVirtualBle();
       std::cout << "X 1\n" << std::flush;
     } else if (op == 'C') {
-      virtualBleConnect("cps_csc");
+      virtualBleConnect(tablePower ? "csc" : "cps_csc");
       std::cout << "C 1\n" << std::flush;
     }
     else if (op == 'S') {
@@ -224,6 +237,7 @@ int main() {
     }
 #endif
     else if (op == 'T') {
+      if (tablePower && !tableImported) return 2;
       rideStarted = true;
       uint32_t now; int watts, cadence, fresh, target; double load;
       if (!(input >> now >> watts >> cadence >> fresh >> target >> load) || now < clockMs || now-clockMs > 1000) return 2;
@@ -253,7 +267,16 @@ int main() {
       for (const auto& row:table.ptData.tableRow) for (const auto& cell:row.tableEntry) cells += cell.readings >= 2;
       std::cout << "T " << pulses << ' ' << motor.getCurrentPosition() << ' ' << motor.target << ' '
                 << cells << ' ' << controller.isTableSeeking() << ' ' << rtConfig->watts.getTarget() << ' '
-                << rtConfig->getMinStep() << ' ' << rtConfig->getMaxStep() << '\n' << std::flush;
+                << rtConfig->getMinStep() << ' ' << rtConfig->getMaxStep();
+      if (tablePower) {
+        std::cout << ' ' << rtConfig->watts.getValue() << ' ' << rtConfig->cad.getValue();
+#if __has_include("FlywheelTemperature.h")
+        std::cout << ' ' << table.flywheel.discCelsius(userConfig->getRoomTemperatureF()) * 1.8f + 32;
+#else
+        std::cout << " nan";
+#endif
+      }
+      std::cout << '\n' << std::flush;
     } else if (op == 'U') {
       // Test-only initial saved-table analog. No mid-ride table/oracle feedback.
       // Fresh TableEntry runtime fields match the production disk-load path;

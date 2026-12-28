@@ -31,6 +31,8 @@ class CscSensorData : public SensorData {
   uint16_t lastWheelEventTime   = 0;
   uint16_t lastCrankEventTime   = 0;
   uint32_t lastWheelRevolutions = 0;
-  uint32_t lastCrankRevolutions = 0;
+  uint16_t lastCrankRevolutions = 0;
+  bool haveWheelEvent           = false;
+  bool haveCrankEvent           = false;
   unsigned long lastUpdateTime  = 0;
 };

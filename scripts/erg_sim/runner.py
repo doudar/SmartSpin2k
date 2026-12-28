@@ -22,7 +22,8 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
         initial_position=7433, rider_config=None, cadence_trace=None, initial_power=None,
         rider_mode="planned", progress=None, sleep=time.sleep, monotonic=time.monotonic,
         homed=True, firmware_position=None, min_watts=50, max_watts=1000, shift_step=1000,
-        power_schedule=None, cadence_schedule=None, packet_ingress=False, connection_events=()):
+        power_schedule=None, cadence_schedule=None, packet_ingress=False, connection_events=(), power_table=None,
+        control_start_s=0):
     """initial_position is the bike's physical position (0 = minimum stop).
 
     Homed firmware shares that coordinate. Unhomed firmware boots at the
@@ -30,7 +31,15 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
     is, with no travel limits until setStepperMinMax() learns them from
     min/max watts. Pulses past a physical stop are lost by the bike but still
     counted by the firmware, so its coordinate drifts like a skipping motor.
+
+    With a power_table export, only CSC crank packets reach the controller.
+    The simulated pedal reports stay on the evaluation side of the bridge.
     """
+    table_power = power_table is not None
+    if table_power and (power_schedule is not None or not packet_ingress or firmware_position is not None):
+        raise ValueError("Table power needs CSC-only packet ingress, no power schedule or firmware position override")
+    if control_start_s and (not table_power or not 0 < control_start_s < workout.duration):
+        raise ValueError("A pedaling lead-in requires a table ride with a later ERG start")
     if firmware_position is None:
         firmware_position = initial_position if homed else UNLIMITED_START_GEAR*shift_step
     if speed < 0 or not math.isfinite(speed):
@@ -48,13 +57,14 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
     rider = PlannedRider(workout) if planned else Rider(rider_config, seed)
     cadence = float(cadence_trace[0, 1]) if cadence_trace is not None else rider.cadence
     bike = Bike(config, initial_position, cadence, seed+1, initial_power)
-    rows, cadence_rows, fresh, previous_target = [], [], True, None
+    rows, cadence_rows, previous_target = [], [], None
+    fresh_pedal_report = True
     asynchronous = packet_ingress or power_schedule is not None or cadence_schedule is not None
     if packet_ingress:
         from scripts.bike_sim.protocol import CrankState, encode_csc, encode_power
         crank = CrankState()
     power_channel = SensorChannel(power_schedule or SensorSchedule(), seed+100)
-    cadence_channel = SensorChannel(cadence_schedule or SensorSchedule(), seed+200)
+    cadence_channel = SensorChannel(cadence_schedule or SensorSchedule(.25 if table_power else 1), seed+200)
     if asynchronous and min(power_channel.schedule.period_s, cadence_channel.schedule.period_s) < tick_ms/1000:
         raise ValueError("Sensor period must be at least one simulation tick")
     held_power, held_cadence = bike.power, bike.cadence
@@ -71,18 +81,18 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
     started = monotonic()
     with Bridge(exe, output/"firmware.log", position=firmware_position, lo=config.min_position,
                 hi=config.max_position, sensitivity=sensitivity, min_watts=min_watts, max_watts=max_watts,
-                shift_step=shift_step, homed=homed, packet_ingress=packet_ingress) as bridge:
+                shift_step=shift_step, homed=homed, packet_ingress=packet_ingress, power_table=power_table) as bridge:
         for stamp in range(0, math.ceil(workout.duration*1000), tick_ms):
             now = stamp/1000
             watts, cue = workout.at(now)
             if now in events: bridge.connection(events[now])
             # Targets are app control input. Only cadence/power/load cross back
             # from the bike; no measured position, target watts, or table oracle.
-            command = watts if watts != previous_target else -1
+            command = watts if now >= control_start_s and watts != previous_target else -1
             if asynchronous:
                 if packet_ingress:
                     crank.advance(now, cadence)
-                power_samples = power_channel.update(now, acquire_power)
+                power_samples = [] if table_power else power_channel.update(now, acquire_power)
                 cadence_samples = cadence_channel.update(now, encode_csc(crank) if packet_ingress else cadence)
                 fresh, cadence_fresh = bool(power_samples), bool(cadence_samples)
                 if packet_ingress:
@@ -97,19 +107,25 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
                     if fresh: held_power = power_samples[-1][1]
                     if cadence_fresh: held_cadence = cadence_samples[-1][1]
             else:
-                held_power, held_cadence, cadence_fresh = bike.power, bike.cadence, fresh
+                held_power, held_cadence = bike.power, bike.cadence
+                fresh = cadence_fresh = fresh_pedal_report
             result = bridge.tick(1000+stamp, held_power, held_cadence, fresh, command, bike.load,
                                  cadence_fresh=cadence_fresh, resistance=bike.resistance)
             pulses, counter, target, cells, seeking, effective_target, min_step, max_step = result
-            if fresh or asynchronous:
+            record = fresh_pedal_report if table_power else (fresh or asynchronous)
+            if record:
                 # bike.position has not yet received this tick's pulses; align the counter with it.
                 lost = (counter-pulses-bike.position)-start_offset
-                rows.append((now, watts, bike.filtered if asynchronous else bike.power, cadence if asynchronous else bike.cadence, bike.position, counter, target, cells, seeking, effective_target,
-                             min_step, max_step, lost, latest_sampled_power if asynchronous else bike.power, held_power))
+                evaluation = bike.filtered if asynchronous and not table_power else bike.power
+                telemetry = ((bridge.table_watts, bridge.table_cadence, bridge.flywheel_f) if table_power
+                             else (latest_sampled_power if asynchronous else bike.power, held_power))
+                rows.append((now, watts, evaluation, cadence if asynchronous else bike.cadence, bike.position, counter, target,
+                             cells, seeking, effective_target, min_step, max_step, lost, *telemetry))
                 if planned:
                     callout, desired, index = rider.plan.at(now)
                     cadence_rows.append((now, index, callout, desired, bike.cadence))
-            previous_target = watts
+            if now >= control_start_s:
+                previous_target = watts
             dt = tick_ms/1000
             if cadence_trace is not None:
                 cadence = float(np.interp(now+dt, cadence_trace[:, 0], cadence_trace[:, 1]))
@@ -117,7 +133,7 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
                 cadence = rider.advance(now+dt, dt)
             else:
                 cadence = rider.advance(now+dt, dt, bike.filtered, cue)
-            fresh = bike.advance(now+dt, dt, pulses, cadence)
+            fresh_pedal_report = bike.advance(now+dt, dt, pulses, cadence)
             if speed:
                 remaining = started+(now+dt)/speed-monotonic()
                 if remaining > 0: sleep(remaining)
@@ -126,6 +142,8 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
         if ingress is not None and (ingress["processed"] == 0 or ingress["rejected"] or ingress["queue_dropped"]):
             raise RuntimeError(f"Incomplete firmware packet ingestion: {ingress}")
         table = bridge.power_table()
+        if table_power and table != bridge.initial_table:
+            raise RuntimeError("Table-derived watts modified the imported power table")
         save_table(output, table)
     if planned:
         import json
@@ -141,7 +159,9 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
             writer = csv.writer(f); writer.writerow(["delivered_s", "acquired_s", "characteristic", "payload_hex"])
             writer.writerows(packet_rows)
     fields = ["time_s", "target_w", "power_w", "cadence_rpm", "physical_steps", "motor_steps", "command_steps", "learned_cells", "table_seeking", "effective_target_w",
-              "min_step", "max_step", "lost_pulses", "latest_acquired_sensor_power_w", "latest_delivered_sensor_power_w"]
+              "min_step", "max_step", "lost_pulses"]
+    fields += (["firmware_power_w", "firmware_cadence_rpm", "firmware_flywheel_f"] if table_power
+               else ["latest_acquired_sensor_power_w", "latest_delivered_sensor_power_w"])
     with (output/"trace.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f); writer.writerow(fields); writer.writerows(rows)
     metadata = {"coverage_level": ("BLE-packet firmware ingestion + FTMS control + virtual motor; no radio or ESP32 scheduler"
@@ -164,4 +184,8 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
                 "cadence_plan_sha256": rider.plan.sha256 if planned else None,
                 "power_table": {"supported_cells": sum(p != -32768 and n >= 2 for p, n in table["cells"]),
                                 "total_cells": table["rows"]*table["columns"], "quality": table["quality"]}}
+    if table_power:
+        metadata.update(initial_table=Path(power_table).name, feedback="pTab4Pwr with CSC only",
+                        power_evaluation_signal="independent simulated pedal reports")
+        metadata["sensor_schedules"]["power"] = None
     return np.array(rows), metadata

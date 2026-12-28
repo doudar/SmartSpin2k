@@ -1,0 +1,312 @@
+"""Peloton pedal reference and production pTab4Pwr over a cadence-only link."""
+
+import csv
+from dataclasses import replace
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+try:
+    import numpy as np
+    import scipy
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest("Install scripts/erg_sim/requirements.txt for the table ride") from exc
+
+from scripts.erg_sim.bikes import load_ptab, profile_from_ptab, travel_max
+from scripts.erg_sim.bridge import Bridge, ROOT, build
+from scripts.erg_sim.calibrate import fit_pedals, metrics, predict_reference
+from scripts.erg_sim.model import Bike, BikeConfig, equilibrium
+from scripts.erg_sim.reference import TABLE_FIELDS, import_table_reference, load_table_reference, read_watt_studio
+from scripts.erg_sim.runner import run
+from scripts.erg_sim.sampling import SensorSchedule
+from scripts.erg_sim.table_ride import recorded_workout, replay, ride_metrics
+from scripts.erg_sim.workout import Segment, Workout
+
+PROFILES = ROOT/"scripts/erg_sim/profiles"
+TABLE = PROFILES/"tables/peloton_20261223.ptab"
+PROFILE = json.loads((PROFILES/"peloton_20261223.json").read_text(encoding="utf-8"))
+REFERENCE = ROOT/"test/data/table_power_20261223.csv"
+
+
+class TestTableInputs(unittest.TestCase):
+    def test_sources_alignment_gaps_and_redaction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log, ride, cleaned = [Path(folder)/name for name in ("log.txt", "ride.csv", "clean.csv")]
+            # Deliberately unrelated pedals and distractor channels. Offset
+            # must come from the same instrument in the CSV and device log.
+            header = ["Seconds", "Grupetto [DirCon] · Power (W)", "SmartTest [DirCon] · FTMS Cadence (rpm)",
+                      "Assioma [ANT+] · Cadence (rpm)", "SmartTest [DirCon] · Power  (W)",
+                      "Assioma [ANT+] · Power  (W)", "Assioma [ANT+] · Left power (W)", "UTC"]
+            rows, lines = [], ["[111500][E](FTMS_SERVER): ERG Mode Target: 175"]
+            for i in range(60):
+                value = 100+(i*37) % 151
+                lines.append(f"\t{i}\t[{100000+i*1000}][E](Main): W={value} C=85 H=167 G=8 R=50 P={10000+i}->14500 FT=99.5")
+                if 5 <= i < 55:
+                    rows.append([i-5, 800, 85, "" if i == 10 else 95, value,
+                                 "" if i == 10 else 3*i, 444, "private"])
+            log.write_text("\n".join(sorted(lines, key=lambda s: int(s.split("[")[1].split("]")[0]))), encoding="utf-8")
+            with ride.open("w", encoding="utf-8-sig", newline="") as stream:
+                csv.writer(stream).writerows([header, *rows])
+            info = import_table_reference(log, ride, cleaned)
+            self.assertAlmostEqual(info["csv_start_device_seconds"], 105, places=3)
+            self.assertNotIn("private", cleaned.read_text())
+            data, events = load_table_reference(cleaned)
+            np.testing.assert_allclose(events, [[6.5, 175]])
+            self.assertEqual(len(data), 50)
+            self.assertEqual(data[0, 1], 15)
+            self.assertTrue(np.isnan(data[5, 1]))
+            self.assertEqual(data[5, 2], 95)
+            self.assertEqual(data[7, 3:6].tolist(), [10012, 14500, 175])
+            self.assertEqual(data[7, 8:].tolist(), [99.5, .5])
+            self.assertEqual(ride_metrics(data)["table_minus_pedals"]["samples"], 49)
+            with self.assertRaisesRegex(ValueError, "gap"):
+                log.write_text("\n".join(line for line in lines if not any(
+                    f"[{ms}]" in line for ms in (105000, 106000, 107000))), encoding="utf-8")
+                import_table_reference(log, ride, cleaned)
+            ride.write_text(",".join(header+[header[4]]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unique"):
+                read_watt_studio(ride)
+
+    def test_reference_keeps_power_gaps_and_rejects_long_cadence_gaps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"gaps.csv"
+            data = np.loadtxt(REFERENCE, skiprows=1, delimiter=",", max_rows=10)
+            data[3:5, 1:3] = np.nan
+            data[:, 7] = np.nan  # Logs without a flywheel column still contain usable power.
+            path.with_suffix(".targets.csv").write_text("time_s,target_w\n1.5,135\n", encoding="utf-8")
+
+            def load():
+                np.savetxt(path, data, delimiter=",", header=",".join(TABLE_FIELDS), comments="")
+                return load_table_reference(path)[0]
+
+            filled = load()
+            self.assertTrue(np.isnan(filled[3:5, 1]).all())
+            self.assertTrue(np.isfinite(filled[:, 2]).all())
+            data[5, 2] = np.nan
+            with self.assertRaisesRegex(ValueError, "crank"):
+                load()
+            data[:, 1] = np.nan
+            with self.assertRaisesRegex(ValueError, "Invalid table"):
+                load()
+
+    def test_subsecond_ftms_commands_and_exit_survive_import(self):
+        data, events = load_table_reference(REFERENCE)
+        workout, start = recorded_workout(events, len(data))
+        self.assertAlmostEqual(start, 17.469)
+        self.assertAlmostEqual(workout.duration, 3739.704)
+        self.assertEqual([workout.at(t)[0] for t in (619, 619.5, 619.7, 3739.6)], [200, 205, 215, 70])
+        self.assertEqual(len(workout.segments), 93)  # One lead-in and 92 FTMS targets.
+        with self.assertRaisesRegex(ValueError, "No recorded ERG"):
+            recorded_workout(np.array([[0, 0]]), len(data))
+
+    def test_sparse_export_preserves_grid_and_missing_positions(self):
+        table = load_ptab(TABLE)
+        self.assertEqual(travel_max(table)[0], 29271)
+        self.assertEqual(table["watts"], list(range(0, 900, 30)))
+        self.assertEqual(table["positions"][0][:6], [None, 9380, 10220, None, None, 14920])
+        self.assertEqual(sum(x is not None for row in table["positions"] for x in row), 99)
+        cfg = BikeConfig(**profile_from_ptab(TABLE, PROFILE)["bike"])
+        self.assertAlmostEqual(equilibrium(cfg, 12480, 80), 150)
+        self.assertLess(equilibrium(cfg, 8300, 80), 30)
+        self.assertGreater(equilibrium(cfg, 8300, 80), 20)
+        for rpm in (60, 82, 100, 109):
+            curve = [equilibrium(cfg, p, rpm) for p in range(0, 29271, 50)]
+            self.assertTrue(np.all(np.diff(curve) >= -1e-9))
+        with tempfile.TemporaryDirectory() as folder:
+            broken = Path(folder)/"mixed.ptab"
+            broken.write_text(TABLE.read_text().replace("60RPM,", "60RPM,,"), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_ptab(broken)
+
+
+class TestPedalModel(unittest.TestCase):
+    def test_crank_work_changes_sign_and_does_not_heat_the_brake(self):
+        cfg = BikeConfig(crank_inertia_kg_m2=10, heat_coefficient_per_c=.002, lag_s=0, delay_s=0, noise_w=0)
+        crank = Bike(cfg, 14000, 80)
+        brake = Bike(replace(cfg, crank_inertia_kg_m2=0), 14000, 80)
+        work = []
+        for t, rpm in enumerate((90, 90, 80), 1):
+            for bike in (crank, brake):
+                bike.advance(t, 1, 0, rpm)
+            work.append(crank.delayed_power-brake.delayed_power)
+            self.assertEqual(crank.heat, brake.heat)
+        energy = .5*10*((90*np.pi/30)**2-(80*np.pi/30)**2)
+        np.testing.assert_allclose(work, [energy, 0, -energy])
+        self.assertLess(brake.delayed_power, Bike(cfg, 14000, 80).delayed_power)
+        for key in ("crank_inertia_kg_m2", "inertia_lag_s", "heat_coefficient_per_c"):
+            with self.assertRaises(ValueError):
+                replace(cfg, **{key: -1})
+
+    def test_live_bike_and_vectorized_prediction_agree_through_surge_and_recovery(self):
+        data = load_table_reference(REFERENCE)[0][2670:2750].copy()
+        data[:, 0] -= data[0, 0]
+        cfg = BikeConfig(**PROFILE["bike"])
+        expected = predict_reference(data, cfg, measured_start=False)
+        bike = Bike(cfg, data[0, 3], data[0, 2])
+        samples = [bike.delayed_power]
+        for tick in range(1, 10*(len(data)-1)+1):
+            t = tick/10
+            pos = float(np.interp(t, data[:, 0], data[:, 3]))
+            rpm = float(np.interp(t, data[:, 0], data[:, 2]))
+            bike.advance(t, .1, float(pos-bike.position), rpm)
+            if tick % 10 == 0:
+                samples.append(bike.delayed_power)
+        np.testing.assert_allclose(samples, expected, atol=1e-6)
+
+    def test_pedal_holdout_beats_separately_refitted_lag_only_model(self):
+        data, _ = load_table_reference(REFERENCE)
+        summary = ride_metrics(data)
+        self.assertEqual(summary["missing_pedal_seconds"], 164)
+        self.assertEqual(summary["table_minus_pedals"]["samples"], 3601)
+        self.assertAlmostEqual(summary["table_minus_pedals"]["bias_w"], -2.0545, places=3)
+        self.assertEqual(summary["erg_first_5s_of_220w_steps"]["samples"], 146)
+        self.assertEqual(summary["erg_after_5s"]["samples"], 3139)
+        self.assertEqual(summary["largest_gap"]["time_s"], 2693)
+        high = summary["erg_after_5s_by_target"]["355"]
+        self.assertEqual((high["efforts"], high["efforts_reading_low"]), (15, 15))
+        self.assertAlmostEqual(high["bias_w"], -10.99, places=2)
+        self.assertEqual(high["stable_motion"]["samples"], 224)
+        self.assertAlmostEqual(high["stable_motion"]["bias_w"], -10.64, places=2)
+        holdout = data[:, 0] >= PROFILE["identification"]["training_end_s"]
+        pred, baseline = [predict_reference(data, BikeConfig(**PROFILE[key]), measured_start=False)
+                          for key in ("bike", "lag_only_bike")]
+        check = metrics(data[holdout, 1], pred[holdout])
+        self.assertEqual(check["samples"], 1243)
+        self.assertLess(check["mae_w"], 7)
+        self.assertLess(check["rmse_w"], 11)
+        self.assertLess(check["mae_w"], .75*metrics(data[holdout, 1], baseline[holdout])["mae_w"])
+        # Even impossible targets, table output, and holdout watts must not
+        # alter the fit. Recompute, rather than trusting a saved grade.
+        data[:, 4:] = 9999
+        data[holdout, 1] = 9999
+        refit = fit_pedals(data, 29271)
+        actual = predict_reference(data, BikeConfig(**refit["bike"]), measured_start=False)
+        self.assertLess(np.mean(np.abs(actual-pred)), .2)
+
+    def test_heat_and_inertia_each_help_on_other_chronological_splits(self):
+        data, _ = load_table_reference(REFERENCE)
+        for fraction in (.5, .75):
+            with self.subTest(training_fraction=fraction):
+                stats = fit_pedals(data, 29271, fraction)["identification"]
+                mae = stats["holdout"]["mae_w"]
+                self.assertLess(mae, .8*stats["lag_only_holdout"]["mae_w"])
+                self.assertLess(mae, stats["lag_and_heat_holdout"]["mae_w"])
+                self.assertLess(mae, stats["lag_and_inertia_holdout"]["mae_w"])
+
+    def test_all_355w_efforts_unseen_during_fit(self):
+        data, events = load_table_reference(REFERENCE)
+        first = events[events[:, 1] == 355, 0][0]
+        fit = fit_pedals(data, 29271, first/data[-1, 0])
+        # Only two paired training seconds reach 15,000 steps. Fitting
+        # another slope to those few steps made all 15 repeats unreliable.
+        effort = (data[:, 5] == 355) & np.isfinite(data[:, 1])
+        self.assertEqual(effort.sum(), 431)
+        self.assertGreater(data[effort, 0].min(), fit["identification"]["training_end_s"])
+        for key in ("bike", "lag_only_bike"):
+            config = BikeConfig(**fit[key])
+            self.assertEqual(config.position_knots[-2:], [15000, 29271])
+            pred = predict_reference(data, config, measured_start=False)
+            self.assertLess(metrics(data[effort, 1], pred[effort])["mae_w"], 13 if key == "bike" else 18)
+            if key == "bike":
+                settled = effort & (data[:, 9] >= 5)
+                self.assertLess(metrics(data[settled, 1], pred[settled])["mae_w"], 10)
+
+
+class TestTableController(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.folder = Path(cls.temp.name)
+        cls.exe = build(cls.folder/"native", packet_ingress=True)
+
+    def run_355_step(self, name, cadence, dropouts=()):
+        # Synthetic delays and surges exercise events that a one-second
+        # recording can't resolve. Observe at 10 Hz without sending pedal data.
+        cfg = replace(BikeConfig(**PROFILE["bike"]), sample_period_s=.1, noise_w=0)
+        workout = Workout([Segment(12, 135, 135), Segment(24, 355, 355), Segment(14, 135, 135)])
+        return run(workout, cfg, self.exe, self.folder/name, packet_ingress=True, power_table=TABLE,
+                   initial_position=12000, sensitivity=3, shift_step=1200, cadence_trace=np.asarray(cadence),
+                   cadence_schedule=SensorSchedule(.25, dropouts=dropouts))
+
+    def test_csc_dropout_ends_seek_even_while_table_watts_keep_changing(self):
+        trace, meta = self.run_355_step("drop", [[0, 85], [12, 85], [14, 98], [19, 98], [40, 85]],
+                                      dropouts=((12.5, 16.5),))
+        self.assertEqual(meta["sensor_counts"]["cadence"]["dropped"], 16)
+        t = trace[:, 0]
+        self.assertTrue(trace[(t >= 12) & (t < 13), 8].any())
+        stale = trace[(t >= 14) & (t < 16.5)]
+        self.assertGreater(np.ptp(stale[:, 13]), 20)
+        self.assertFalse(stale[:, 8].any())
+        self.assertEqual(np.ptp(stale[:, 6]), 0)
+        self.assertLess(trace[(t >= 17) & (t < 19), 6].min(), stale[-1, 6])
+        self.assertAlmostEqual(trace[(t >= 21) & (t < 26), 13].mean(), 355, delta=15)
+
+    def test_cadence_surge_releases_high_side_seek_and_reduces_resistance(self):
+        trace, _ = self.run_355_step("surge", [[0, 85], [13.5, 85], [14.5, 105], [21, 105],
+                                               [26, 99], [35, 100], [40, 85]])
+        spike = int(np.argmax(trace[:, 13]))
+        self.assertGreater(trace[spike, 13], 375)
+        self.assertTrue(trace[spike-1, 8])
+        self.assertFalse(trace[spike+1, 8])
+        self.assertLess(trace[spike+1, 6], trace[spike-1, 4])
+        self.assertLess(trace[spike+8, 4], trace[spike-1, 4])
+        self.assertAlmostEqual(trace[-1, 13], 135, delta=10)
+
+    def test_full_csc_only_erg_replay(self):
+        data, events = load_table_reference(REFERENCE)
+        scores, meta = replay(data, events, PROFILE, TABLE, self.exe, self.folder/"ride")
+        self.assertAlmostEqual(scores["duration_s"], 3722.235)
+        self.assertEqual(scores["segments"], 92)
+        self.assertEqual(meta["power_table"]["supported_cells"], 99)
+        self.assertEqual(meta["sensor_counts"]["power"]["delivered"], 0)
+        self.assertEqual(meta["packet_ingress_evidence"]["processed"], 14959)
+        self.assertEqual(scores["firmware_minus_smarttest"]["samples"], 3722)
+        self.assertEqual(scores["modeled_pedals_minus_assioma"]["samples"], 3561)
+        self.assertLess(scores["firmware_minus_smarttest"]["mae_w"], 4)
+        self.assertLess(scores["firmware_minus_smarttest_first_5s"]["mae_w"], 7.5)
+        self.assertLess(scores["modeled_pedals_minus_assioma"]["mae_w"], 10)
+        self.assertLess(scores["position_mae_steps"], 150)
+        self.assertLess(scores["estimated_flywheel_mae_f"], 1)
+        trace = np.loadtxt(self.folder/"ride/trace.csv", delimiter=",", skiprows=1)
+        self.assertTrue(np.all(trace[:18, 4] == PROFILE["start_position"]))
+        self.assertGreater(trace[17, 13], 0)
+        self.assertGreater(trace[18, 4], trace[17, 4])
+        # Check how the high-power repeats felt at the pedals independently of
+        # the firmware estimate. A future controller may reduce the measured gap.
+        high = scores["erg_after_5s_by_target"]["355"]
+        self.assertEqual(high["samples"], 358)
+        self.assertAlmostEqual(high["mean_pedals_w"], 366.27, delta=15)
+
+    def test_power_is_an_independent_observer(self):
+        config = BikeConfig(**PROFILE["bike"])
+        workout = Workout([Segment(30, 135, 135, 85), Segment(30, 355, 355, 100), Segment(30, 135, 135, 85)])
+        def simulate(scale):
+            cfg = replace(config, watts_at_80rpm=[scale*w for w in config.watts_at_80rpm])
+            return run(workout, cfg, self.exe, self.folder/str(scale), packet_ingress=True,
+                       power_table=TABLE, initial_position=11500, sensitivity=3)[0]
+        normal, biased = simulate(1), simulate(1.5)
+        self.assertGreater(np.mean(np.abs(normal[:, 2]-biased[:, 2])), 70)
+        np.testing.assert_array_equal(normal[:, 3:], biased[:, 3:])
+        self.assertGreater(np.ptp(normal[:, 5]), 2500)
+        self.assertTrue(normal[:, 8].any())
+        self.assertLess(abs(normal[-1, 13]-135), 10)
+        with (self.folder/"1/sensor_packets.csv").open(newline="") as stream:
+            self.assertEqual({row["characteristic"] for row in csv.DictReader(stream)}, {"2a5b"})
+
+    def test_invalid_coordinates_and_meter_packets_are_rejected(self):
+        def bridge(**kwargs):
+            return Bridge(self.exe, self.folder/"guard.log", packet_ingress=True, power_table=TABLE, **kwargs)
+        with self.assertRaisesRegex(ValueError, "homed"):
+            bridge(homed=False)
+        with self.assertRaisesRegex(ValueError, "HMax"):
+            bridge(hi=29725)
+        with bridge(hi=29271) as device:
+            self.assertEqual(device.power_table()["cells"][:2], [[-32768, 0], [938, 4]])
+            for reconnect in (False, True):
+                if reconnect:
+                    device.connection(False)
+                    device.connection(True)
+                with self.assertRaisesRegex(RuntimeError, "packet rejected"):
+                    device.notify(0x2a63, b"\0\0\xc8\0")

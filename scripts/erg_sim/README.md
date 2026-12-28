@@ -1,4 +1,4 @@
-> Coverage notice: this is a native controller/component simulator, not BLE/DirCon end-to-end firmware testing. See [ride testing](../../docs/ride-testing.md) for pinned comparisons and the real-BLE bench path.
+> This host simulator runs production controller code. The table ride and paired comparisons also exercise packet ingestion. See [ride testing](../../docs/ride-testing.md) for radio, hardware and scheduling limits.
 
 # ERG rider/bike simulator
 
@@ -19,7 +19,7 @@ extra_scripts = post:scripts/erg_sim/native_hook.py
 ```
 
 After a successful native build, the hook runs the Python simulator checks,
-including the complete Random_Attacks workout at FTP 305 W. This also runs when
+including the complete Random_Attacks workout at FTP 305 W and the saved-table ride. This also runs when
 the binary is already up to date. A simulator failure fails the build/test command;
 if it succeeds, the normal native Test action proceeds to the C++ Unity tests.
 The hook prints the output folder, `test/output/erg_regression/`; open `response.png`,
@@ -49,7 +49,7 @@ Python 3.11+ and `g++` on PATH are required. From the repository root:
 ```sh
 python -m pip install -r scripts/erg_sim/requirements.txt
 python -m scripts.erg_sim run --ftp 305
-python -B -m unittest discover -s test -p test_erg_simulator.py
+python -B -m unittest discover -s test -p "test_erg_simulator*.py"
 ```
 
 The default is the supplied `workouts/Random_Attacks.zwo`, FTP **305 W**, seed 27,
@@ -78,6 +78,70 @@ held sensor reports. Repeated equal watts still constitute fresh reports.
 The runner rebuilds its native executable on every invocation so edits to
 `src/ERG_Mode.cpp`, its settings/helpers, power-table learning, or motor dispatch
 are actually tested. It does not build ESP32 firmware or alter controller code.
+
+## Replay the December 23 Peloton table ride
+
+```sh
+python -m scripts.erg_sim table-ride
+python -m scripts.erg_sim table-ride --refit --output test/output/table_refit
+python -m scripts.erg_sim table-ride --log ride.txt --csv recording.csv --table bike.ptab --output test/output/table_import
+```
+
+The first command uses the saved profile, numeric samples in
+`test/data/table_power_20261223.csv` and subsecond FTMS events in the adjacent
+`.targets.csv` file. Open `test/output/table_ride/validation.json`
+and `table_ride.png` for the [ride analysis](../../docs/validation/table-power-2026-12-23.md).
+The second command refits the pedal model and three simpler models from the fixture.
+The third imports a Watt-Studio recording and a matching device log, writes
+`reference.csv` and `reference.targets.csv` and refits.
+Use `--reference` and `--profile` together when replaying a different saved fit.
+
+The importer matches SmartTest power and FTMS cadence against the device status
+log. It leaves Assioma and SmartTest on the same recording clock. It preserves
+missing watts and interpolates only one or two bracketed missing cadence reports.
+The report separates meter agreement, predicted pedal power at recorded motor
+positions, and the controller replay. The five-second split describes these
+recorded ERG targets. The standard workout grade still uses its own three-second
+allowance.
+
+The replay starts homed with the supplied sparse table. It holds position while
+the rider pedals before the first FTMS target. It sends the logged targets and
+synthetic CSC crank events from the recorded cadence. Only the controller
+moves the simulated motor. Simulated pedal power is scored independently and
+never sent to firmware. The default CSC rate is an assumption. Use
+`--cadence-period 0.5` or `--cadence-period 1` to try 2 Hz or 1 Hz.
+
+Run a different workout on this bike using the normal `run` options.
+
+```sh
+python -m scripts.erg_sim run --profile scripts/erg_sim/profiles/peloton_20261223.json --power-table scripts/erg_sim/profiles/tables/peloton_20261223.ptab --sensitivity 3 --output test/output/table_random_attacks
+```
+
+`--power-table` requires a homed profile with matching travel and grid.
+The file is a companion-app CSV export. Each position retains its original
+watt column, including exports with 38 labels over uniform 30-value rows.
+Empty positions remain unknown. Each filled cell receives the firmware's
+row-import weight because the CSV omits confidence counts. The final RAM
+snapshot must match this input. In `trace.csv`, `power_w` is the simulated
+pedal reading and `firmware_power_w` is the table estimate. Both are graded.
+Use `import-ptab` below only to derive a bike curve from a table. Doing that
+with the same table used for feedback would make the validation circular.
+
+### Test the 1 Hz pedal estimator
+
+Run `python -m scripts.erg_sim.pedals` to score the experimental C++ estimator
+on the device's own cadence and live brake position. This replays the original
+device snapshots without a simulated rider or motor. Use `--log ride.txt` to
+regenerate `snapshots.csv` from the matching December device log. Output goes
+to `test/output/predicted_pedals/` and includes `trace.csv` and `validation.json`.
+See the [results and assumptions](../../docs/validation/table-power-2026-12-23.md#can-the-esp32-estimate-pedal-power-at-1-hz).
+
+Keep this estimator separate from the resistance controller. The predictor
+consumes the existing unsmoothed table lookup, the cadence value and its
+original sample timestamp. A new brake position can update the estimate
+between cadence reports. Reset on source, table or homing changes. Stale
+or unsupported input returns `Unavailable`. The production firmware does
+not instantiate the predictor or publish its output.
 
 ## Other bikes, unhomed sessions, and travel limits
 
@@ -153,8 +217,8 @@ ZWO and writes `test/output/erg_regression/`:
 - `learned.ptab`: final controller RAM table exported in the firmware's binary
   format: LE int32 version/quality, one-byte homed flag, row-major int16 position
   and int8 reading weight. Positions retain `TABLE_DIVISOR` scaling. This simulator
-  has no FTMS calibration trailer. The physical table comes from production
-  learning, not from the simulator's known resistance curve. This exports the
+  has no FTMS calibration trailer. The table comes from production learning
+  or a supplied saved-table export. This exports the
   final snapshot even though LittleFS persistence is stubbed.
 - `power_table.json` / `power_table.csv`: table dimensions, coordinates and raw
   entries, including empty cells. Reading weight 1 is inferred/low confidence;
@@ -213,7 +277,7 @@ The native adapter compiles complete production `ERG_Mode.cpp`, production
 `PowerTable::processPowerValue/newEntry`, `PowerBuffer`, `PTHelpers`, travel-limit
 logic, `SS2K::moveStepper`, and `_findEndStop`/StallGuard baseline logic. Only the
 peripherals, persistence, network services, and pulse generation are substituted.
-Pulse generation uses 3,000 steps/s² acceleration, configured speed, and a 1 ms
+Pulse generation uses `STEPPER_ACCELERATION` (16,000 logical steps/s²), configured speed, and a 1 ms
 integrator. The motor counter counts pulses even at a physical endstop, so the
 firmware must detect load rather than read a hidden position sensor.
 
@@ -224,7 +288,7 @@ thermal protection, FTMS calibration, BLE delivery, or ESP32 scheduling.
 The SG adapter maps dimensionless load to a synthetic SG result; it is not a
 calibrated torque-in-Nm or TMC electrical model. Filesystem writes are stubbed.
 
-The effective bike model is:
+The default September bike uses the following model.
 
 1. Motor pulses move the physical resistance position, with optional backlash
    and physical stops.
@@ -301,7 +365,7 @@ intensity-based cadence schedule is generated. Descriptive text is not executed.
 `--cadence` and `--variation` apply only to that stochastic mode. Reference
 validation continues using recorded cadence rather than either synthetic rider.
 
-## Reference fitting and reproduction
+## September reference fitting and reproduction
 
 ```sh
 python -m scripts.erg_sim fit --log "ride-log.txt" --fit "activity.fit"

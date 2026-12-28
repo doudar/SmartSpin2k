@@ -22,7 +22,7 @@ def run_erg(source, target, env):
         return 1
     result = subprocess.run(
         [python, "-B", "-m", "unittest", "discover", "-s", "test",
-         "-p", "test_erg_simulator.py", "-v"], cwd=root,
+         "-p", "test_erg_simulator*.py", "-v"], cwd=root,
     )
     print(f"ERG graphs and grades: {root / 'test/output/erg_regression'}", file=sys.stderr, flush=True)
     return result.returncode

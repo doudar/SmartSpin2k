@@ -6,6 +6,14 @@ import math
 import random
 
 
+# Same two disc/hub decay modes and 110 F table reference as
+# FlywheelTemperature.h. The simulated bike has its own heat state, driven
+# only by its brake curve. Its fitted sensitivity is independent of firmware.
+HEAT_MODES = ((.05863366, .0070550505), (.09136634, .0009449495))
+ROOM_TO_REFERENCE_C = (72 - 110) / 1.8
+CRANK_ENERGY = .5 * (math.pi / 30)**2  # J per kg m^2 per RPM squared
+
+
 @dataclass
 class BikeConfig:
     position_knots: list = field(default_factory=lambda: [0, 6000, 8000, 10000, 12000, 14000, 16000, 20000, 24482])
@@ -33,6 +41,11 @@ class BikeConfig:
     # (knob slack) between levels. 0 keeps the continuous brake.
     resistance_step_steps: float = 0
     resistance_hysteresis_steps: float = 0
+    # Optional pedal-meter model. Brake load depends on heat. Changing
+    # flywheel energy affects pedal power but is not dissipated at the brake.
+    heat_coefficient_per_c: float = 0
+    crank_inertia_kg_m2: float = 0
+    inertia_lag_s: float = 0
 
     def __post_init__(self):
         if not (math.isfinite(self.floor_watts_at_80rpm) and self.floor_watts_at_80rpm >= 0 and
@@ -56,6 +69,8 @@ class BikeConfig:
             raise ValueError("Invalid physical travel")
         if self.resistance_step_steps < 0 or self.resistance_hysteresis_steps < 0:
             raise ValueError("Invalid resistance quantization")
+        if not all(math.isfinite(v) and v >= 0 for v in (self.heat_coefficient_per_c, self.crank_inertia_kg_m2, self.inertia_lag_s)):
+            raise ValueError("Heat and crank inertia parameters must be finite and nonnegative")
 
 
 def interpolate(x, xs, ys):
@@ -87,21 +102,33 @@ def _surface_grid(surface, max_position):
     rows = np.asarray(surface["positions"], float)
     if rows.shape != (len(cadences), len(watts)) or len(cadences) < 2 or np.any(np.diff(cadences) <= 0) or np.any(np.diff(watts) <= 0):
         raise ValueError("Surface needs increasing cadences/watts and one position per cell")
+    # Empty cells are unknown, including the low end of a sparse table. Use
+    # only rows with two anchors for the plant. Never mutate the export.
+    usable = np.isfinite(rows).sum(axis=1) >= 2
+    if usable.sum() < 2:
+        raise ValueError("Surface needs two cadence rows with at least two anchors each")
+    cadences, rows = cadences[usable], rows[usable]
     grid_positions = np.arange(0, max_position+SURFACE_POSITION_STEP, SURFACE_POSITION_STEP, dtype=float)
     by_row = np.empty((len(cadences), len(grid_positions)))
     for r, row in enumerate(rows):
+        present = np.isfinite(row)
+        row, labels = row[present], watts[present]
         if np.any(np.diff(row) < 0): raise ValueError("Surface rows must be nondecreasing in position")
-        steps = np.diff(row)
+        steps = np.diff(row)/np.diff(labels)
+        if not np.any(steps > 0): raise ValueError("Surface row needs two distinct positions")
         small = steps < .25*np.median(steps[steps > 0])
         end = len(row)
         while end > 2 and small[end-2]: end -= 1
-        x, y = row[:end], watts[:end]
+        x, y = row[:end], labels[:end]
         keep = np.r_[True, np.diff(x) > 0]
         x, y = x[keep], y[keep]
         if len(x) < 2: raise ValueError("Surface row needs two distinct positions")
         tail = max(0, len(x)-4)
         slope = (y[-1]-y[tail])/(x[-1]-x[tail])
         values = np.interp(grid_positions, x, y, left=0.0)
+        if y[0] > 0:
+            below = grid_positions < x[0]
+            values[below] = np.maximum(0, y[0]+(grid_positions[below]-x[0])*(y[1]-y[0])/(x[1]-x[0]))
         beyond = grid_positions > x[-1]
         values[beyond] = y[-1]+slope*(grid_positions[beyond]-x[-1])
         by_row[r] = values
@@ -166,7 +193,10 @@ class Bike:
     def __init__(self, config, position, cadence=80, seed=1, initial_power=None):
         self.config = config
         self.position = max(config.min_position, min(config.max_position, position))
-        self.filtered = equilibrium(config, self.position, cadence) if initial_power is None else initial_power
+        self.previous_rpm = cadence
+        self.inertial_watts = 0.0
+        self.heat = [0.0, 0.0]
+        self.filtered = self.brake_watts(equilibrium(config, self.position, cadence), 0) if initial_power is None else initial_power
         self.history = deque([(0.0, self.filtered, cadence)])
         self.next_report = config.sample_period_s
         self.power, self.cadence = round(self.filtered), round(cadence)
@@ -184,8 +214,18 @@ class Bike:
         step = config.resistance_step_steps
         self.resistance = round(self.position/step) if step else -1
         if step:
-            self.filtered = equilibrium(config, self.brake_position(), cadence) if initial_power is None else initial_power
+            self.filtered = self.brake_watts(equilibrium(config, self.brake_position(), cadence), 0) if initial_power is None else initial_power
             self.power = round(self.filtered)
+        self.filtered_brake = self.filtered
+
+    def brake_watts(self, reference_watts, dt):
+        coefficient = self.config.heat_coefficient_per_c
+        if not coefficient:
+            return reference_watts
+        factor = 1 / max(1/1.10, 1 + coefficient*(ROOM_TO_REFERENCE_C + sum(self.heat)))
+        for i, (rise, rate) in enumerate(HEAT_MODES):
+            self.heat[i] += (reference_watts*rise - self.heat[i]) * -math.expm1(-rate*dt)
+        return reference_watts * max(.85, factor)
 
     def brake_position(self):
         """Physical brake position: the knob itself, or its whole resistance level."""
@@ -227,16 +267,24 @@ class Bike:
         self.position = max(cfg.min_position, min(cfg.max_position, requested))
         # Dimensionless opposing motor load. SG adapter is synthetic, not Nm.
         self.load = 1.0 if requested != self.position else 0.0
-        physical = equilibrium(cfg, self.brake_position(), cadence)
+        physical = self.brake_watts(equilibrium(cfg, self.brake_position(), cadence), dt)
         alpha = 1.0 if cfg.lag_s == 0 else -math.expm1(-dt/cfg.lag_s)
-        self.filtered += alpha*(physical-self.filtered)
-        self.history.append((now, self.filtered, cadence))
+        self.filtered_brake += alpha*(physical-self.filtered_brake)
+        if cfg.crank_inertia_kg_m2 and dt > 0:
+            # Signed change in kinetic energy, referred to the crank. Pedal
+            # torque responds to acceleration before the delayed load signal.
+            change = CRANK_ENERGY * cfg.crank_inertia_kg_m2 * (cadence**2 - self.previous_rpm**2) / dt
+            gain = -math.expm1(-dt/cfg.inertia_lag_s) if cfg.inertia_lag_s else 1
+            self.inertial_watts += gain*(change - self.inertial_watts)
+            self.previous_rpm = cadence
+        self.filtered = max(0, self.filtered_brake + self.inertial_watts)
+        self.history.append((now, self.filtered_brake, cadence))
         while len(self.history) > 2 and self.history[1][0] <= now-cfg.delay_s:
             self.history.popleft()
         delayed_t = now-cfg.delay_s
         a, b = self.history[0], self.history[min(1, len(self.history)-1)]
         f = max(0, min(1, (delayed_t-a[0])/(b[0]-a[0]))) if b[0] > a[0] else 0
-        delayed = a[1] + f*(b[1]-a[1])
+        delayed = max(0, a[1] + f*(b[1]-a[1]) + self.inertial_watts)
         self.delayed_power = delayed
         fresh = now+1e-9 >= self.next_report
         if fresh:

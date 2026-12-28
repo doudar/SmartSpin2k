@@ -163,7 +163,7 @@ class GattContractTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('g++') and shutil.which('gcc'), 'Production parser conformance requires g++ and gcc')
 class FirmwareDecoderConformanceTests(unittest.TestCase):
-    """Compile actual production parsers; explicitly record known protocol defects."""
+    """Exercise the production parsers with wire-format sensor data."""
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory(prefix='bike-parser-')
@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> bytes;
     for (size_t i = 0; i < line.size(); i += 2) bytes.push_back(std::stoul(line.substr(i, 2), nullptr, 16));
     sensor->decode(bytes.data(), bytes.size());
-    std::cout << sensor->getPower() << " " << sensor->getCadence() << "\n";
+    std::cout << sensor->getPower() << " " << sensor->getCadence() << " " << sensor->getSpeed() << "\n";
   }
 }
 ''')
@@ -233,18 +233,35 @@ int main(int argc, char** argv) {
                     encode_power(200, CrankState(revolutions=0, last_event_s=64.5))]
         self.assertAlmostEqual(self.decode('power', payloads)[-1][1], 60, delta=.1)
 
-    @unittest.expectedFailure
-    def test_known_firmware_csc_crank_counter_wrap_defect(self):
+    def test_csc_crank_counter_wrap(self):
         payloads = [encode_csc(CrankState(revolutions=65535, last_event_s=1)),
                     encode_csc(CrankState(revolutions=0, last_event_s=2))]
         self.assertEqual(self.decode('cadence', payloads)[-1][1], 60)
 
-    @unittest.expectedFailure
-    def test_known_firmware_csc_timer_wrap_off_by_one(self):
+    def test_csc_timer_wrap_preserves_all_ticks(self):
         payloads = [encode_csc(CrankState(revolutions=1, last_event_s=64817/1024)),
                     encode_csc(CrankState(revolutions=2, last_event_s=65500/1024)),
                     encode_csc(CrankState(revolutions=3, last_event_s=(65500+307)/1024))]
         self.assertEqual(self.decode('cadence', payloads)[-1][1], 200)
+
+    def test_csc_simultaneous_wrap_and_zero_timestamp(self):
+        payloads = [struct.pack('<BIHHH', 3, 0xffffffff, 64512, 65535, 64512),
+                    struct.pack('<BIHHH', 3, 0, 0, 0, 0),
+                    struct.pack('<BIHHH', 3, 1, 512, 1, 512)]
+        first, wrapped, following = self.decode('cadence', payloads)
+        self.assertTrue(math.isnan(first[1]) and math.isnan(first[2]))
+        self.assertEqual([wrapped[1], following[1]], [60, 120])
+        self.assertAlmostEqual(wrapped[2], 7.542, places=3)
+        self.assertAlmostEqual(following[2], 15.084, places=3)
+
+    def test_csc_cold_start_and_truncated_fields(self):
+        first = struct.pack('<BHH', 2, 1, 0)
+        packets = [bytes([2, 0, 0, 0, 0]), first, struct.pack('<BIH', 3, 100, 1000),
+                   struct.pack('<BHH', 2, 2, 1024)]
+        results = self.decode('cadence', packets)
+        self.assertTrue(all(math.isnan(v[1]) for v in results[:3]))
+        self.assertEqual(results[-1][1], 60)
+        self.assertTrue(all(math.isnan(v[2]) for v in results))
 
 
 if __name__ == '__main__':

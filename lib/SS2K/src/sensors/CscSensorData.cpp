@@ -38,8 +38,14 @@ float CscSensorData::getSpeed() { return this->speed; }
 int CscSensorData::getResistance() { return INT_MIN; }
 
 void CscSensorData::decode(uint8_t *data, size_t length) {
-  uint8_t flags = data[0];
-  int pos = 1;  // Start after flags byte
+  if (!data || !length) return;
+  const uint8_t flags = data[0];
+  if (length < 1u + ((flags & 0x01) ? 6u : 0u) + ((flags & 0x02) ? 4u : 0u)) return;
+  int pos = 1;
+
+  // CSC event ticks wrap every 64 s. Subtract modulo the wire width, including the tick at zero.
+  // Two flags reuse the upper half of the old crank count. Ignore an initial all-zero idle sample.
+  // Xtensa -Os: same 52-byte object, 48-byte frame and no allocations. Estimate +10-20 cycles/packet for validation and state checks.
 
   // Check wheel revolution data present flag (bit 0)
   if (flags & 0x01) {
@@ -48,13 +54,8 @@ void CscSensorData::decode(uint8_t *data, size_t length) {
     uint16_t wheelEventTime = get_le16(&data[pos]);
     pos += 2;
 
-    // Calculate speed if we have previous measurements
-    if (lastWheelEventTime > 0) {
-      // Handle timer wraparound (16-bit timer)
-      uint16_t timeDiff = (wheelEventTime >= lastWheelEventTime) ? 
-                         (wheelEventTime - lastWheelEventTime) : 
-                         (65535 - lastWheelEventTime + wheelEventTime);
-      
+    if (haveWheelEvent) {
+      const uint16_t timeDiff = static_cast<uint16_t>(wheelEventTime - lastWheelEventTime);
       if (timeDiff > 0) {
         // Convert to meters/second then km/h
         // Time is in 1/1024th of a second
@@ -64,6 +65,8 @@ void CscSensorData::decode(uint8_t *data, size_t length) {
         float speedMS = (revolutions * wheelCircumference) / timeSeconds;
         this->speed = speedMS * 3.6f; // Convert m/s to km/h
       }
+    } else {
+      haveWheelEvent = wheelRevolutions != 0 || wheelEventTime != 0;
     }
 
     lastWheelRevolutions = wheelRevolutions;
@@ -76,16 +79,11 @@ void CscSensorData::decode(uint8_t *data, size_t length) {
     pos += 2;
     uint16_t crankEventTime = get_le16(&data[pos]);
 
-    // Calculate cadence if we have previous measurements
-    if (lastCrankEventTime > 0) {
-      // Handle timer wraparound (16-bit timer)
-      uint16_t timeDiff = (crankEventTime >= lastCrankEventTime) ?
-                         (crankEventTime - lastCrankEventTime) :
-                         (UINT16_MAX - lastCrankEventTime + crankEventTime);
-      
+    if (haveCrankEvent) {
+      const uint16_t timeDiff = static_cast<uint16_t>(crankEventTime - lastCrankEventTime);
       if (timeDiff > 0) {
         // Time is in 1/1024th of a second
-        float revolutions = crankRevolutions - lastCrankRevolutions;
+        const uint16_t revolutions = static_cast<uint16_t>(crankRevolutions - lastCrankRevolutions);
         float timeMinutes = (timeDiff / 1024.0f) / 60.0f;
         float calculatedCadence = std::round(revolutions / timeMinutes);
         
@@ -100,10 +98,12 @@ void CscSensorData::decode(uint8_t *data, size_t length) {
         }
       } else {
         unsigned long currentTime = getTimeMillis();
-        if (currentTime - lastUpdateTime > 2500) {  // Require five seconds before setting 0 cadence
+        if (currentTime - lastUpdateTime > 2500) {
           this->cadence = 0;
         }
       }
+    } else {
+      haveCrankEvent = crankRevolutions != 0 || crankEventTime != 0;
     }
 
     lastCrankRevolutions = crankRevolutions;
