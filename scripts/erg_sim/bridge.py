@@ -18,7 +18,7 @@ def function(source, signature):
     return source[start:end]
 
 
-def build(folder, *, source_root=None, packet_ingress=False):
+def build(folder, *, source_root=None, packet_ingress=False, timed_stepper=False):
     """Compile one firmware revision using this same test adapter.
 
     This is a controller/component experiment, not BLE end-to-end coverage.
@@ -61,15 +61,19 @@ inline unsigned long millis() { return clockMs; }
                     .replace("/* VIRTUAL_FTMS_IMPLEMENTATION */", ftms_implementation))
         sources = list(map(str, ble["sources"]))
         flags = ["-DSS2K_PACKET_INGRESS", *ble.get("flags", [])]
+    if timed_stepper:
+        from . import virtual_stepper
+        sources.append(str(virtual_stepper.prepare(folder/"stepper")))
+        flags.extend(["-DSS2K_TIMED_STEPPER", "-I"+str(folder/"stepper")])
     cpp = folder/"erg_bridge.cpp"
     cpp.write_text(template.replace("/* PRODUCTION_ERG */", source).replace("/* PRODUCTION_TABLE */", table)
                    .replace("/* PRODUCTION_TABLE_MODE */", function(gearing, "bool SS2K::usePowerTableForPower()"))
                    .replace("/* PRODUCTION_STEPPER */", function(stepper, "void SS2K::moveStepper("))
                    .replace("/* PRODUCTION_HOMING */", homing), encoding="utf-8")
     exe = folder/"erg_bridge.exe"
-    subprocess.run([compiler, "-O2", "-std=c++17", "-DPLATFORMIO_ENV_NATIVE", "-I"+str(folder),
+    subprocess.run([compiler, "-O2", "-std=c++17", "-DPLATFORMIO_ENV_NATIVE", "-I"+str(folder), *flags,
                     "-I"+str(root/"include"), "-I"+str(root/"lib/SS2K/include"), "-I"+str(root/"lib/ArduinoCompat/include"),
-                    str(cpp), str(root/"src/PowerTable_Helpers.cpp"), *sources, *flags, "-o", str(exe)], check=True)
+                    str(cpp), str(root/"src/PowerTable_Helpers.cpp"), *sources, "-o", str(exe)], check=True)
     return exe
 
 
@@ -93,6 +97,7 @@ class Bridge:
                     f"{max_watts} {shift_step} {int(homed)}")
             mode = " 1" if self.table_power else " 2" if meter_table is not None else ""
             reply = self.exchange(init + mode)
+            self.motor_model = reply.pop() if reply[-1:] == ["SS2KStepper"] else "component"
             if reply[:2] != ["I", "1"] or len(reply) != (3 if saved is not None else 2):
                 raise RuntimeError("Bridge protocol version mismatch")
             if saved is not None:
@@ -165,6 +170,14 @@ class Bridge:
         if row[0] != "S" or len(row) != 9:
             raise RuntimeError("Malformed firmware ingress statistics")
         return dict(zip(("attempted", "accepted", "rejected", "queue_dropped", "processed", "bytes", "final_power_w", "final_cadence_rpm"), map(float, row[1:])))
+
+    def motor_travel_steps(self):
+        if self.motor_model != "SS2KStepper":
+            return None
+        row = self.exchange("M")
+        if len(row) != 3 or row[0] != "M" or int(row[2]) <= 0:
+            raise RuntimeError("Malformed motor travel statistics")
+        return int(row[1])/int(row[2])
 
     def power_table(self):
         row = self.exchange("P")

@@ -165,7 +165,7 @@ def main():
         rider.__post_init__()
         workout = Workout.load(args.workout, args.ftp)
         packets = args.power_table is not None or args.meter_table is not None
-        exe = args.exe or build(args.output/"native", packet_ingress=packets)
+        exe = args.exe or build(args.output/"native", packet_ingress=packets, timed_stepper=packets)
         start = resolve_start(args.start_position, profile, cfg)
         trace, metadata = run(workout, cfg, exe, args.output, seed=args.seed, speed=args.speed, tick_ms=args.tick_ms,
                               sensitivity=args.sensitivity, rider_config=rider, rider_mode=args.rider_mode,

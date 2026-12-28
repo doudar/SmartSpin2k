@@ -135,6 +135,10 @@ and 7.80 W afterward. Rapid changes remain harder to predict.
 
 ### Replaying the original controller
 
+This section and the temperature experiment below record the original
+component-model runs. The [forecast comparison](#pedal-estimates-and-erg-lookahead)
+uses the production motor planner for both firmware versions.
+
 The host loads the [supplied app export](../../scripts/erg_sim/profiles/tables/peloton_20261223.ptab)
 once. It preserves 99 filled and 201 empty cells and uses the recorded
 29,271-step maximum. The CSV omits confidence counts, so each filled position
@@ -245,29 +249,30 @@ watts, power safety limits, motor travel bounds and overall timeout still apply.
 Run `python -m scripts.erg_sim table-ride --cadence-period 1` to test the
 1 Hz case. The table below compares the merged baseline (`bc16c88f`) with
 the new firmware using the same recorded cadence, target commands, table
-and independently simulated pedals. Each peak is the highest one-second
+and independently simulated pedals. Both runs use the production motor
+planner with the [timed host queue](../../scripts/erg_sim/virtual_stepper.py).
+Each peak is the highest one-second
 pedal report in the first five seconds of a 135 → 355 W step. There are
 15 such steps. The last column covers all 3,722 ERG seconds.
 
 | CSC rate | Mean peak, W | Worst peak, W | Pedals vs target MAE, W |
 |---|---:|---:|---:|
-| 1 Hz | 430.6 → 375.1 | 525 → 443 | 12.70 → 11.57 |
-| 2 Hz | 422.3 → 390.7 | 511 → 438 | 12.42 → 11.60 |
-| 4 Hz | 418.2 → 386.8 | 481 → 431 | 12.28 → 11.39 |
+| 1 Hz | 430.5 → 375.6 | 525 → 445 | 12.67 → 11.53 |
+| 2 Hz | 421.6 → 390.9 | 508 → 437 | 12.35 → 11.52 |
+| 4 Hz | 418.4 → 387.1 | 480 → 432 | 12.22 → 11.35 |
 
 At 1 Hz, the mean absolute difference between the firmware output and the
-simulated pedals fell from 8.99 to 7.91 W overall and from 25.85 to 20.92 W
+simulated pedals fell from 8.97 to 7.90 W overall and from 25.69 to 20.73 W
 in the first five seconds of all target changes. The tradeoff is a brief
 undershoot. Five to ten seconds into the 355 W efforts, simulated power
 averaged 351 W and reached a low of 317 W. Mean absolute error in that
-window fell from 25.3 to 12.3 W. Summing absolute motor position changes
-between successive one-second reports gives about 5% more movement at 1 Hz.
-This measure misses reversals between samples.
+window fell from 25.2 to 12.3 W. Counting every pulse in both directions
+shows 6.0% more motor travel at 1 Hz, including reversals between reports.
 
 At **43:53**, cadence had climbed from 84 to 102 RPM in three seconds.
-The new firmware saw 99 RPM and reported 322 W at the 443 W simulated
+The new firmware saw 99 RPM and reported 323 W at the 445 W simulated
 peak. Replaying the exact same motor pulses at 84 RPM from 43:50 produced
-317 W at that instant. Faster rotation at the loaded brake contributed
+318 W at that instant. Faster rotation at the loaded brake contributed
 about 82 W and acceleration contributed 44 W. The separately recorded
 Assiomas read 454 W at 43:53. The largest recorded meter gap at **44:53**
 was a different effort. At that second the baseline and revised simulations
@@ -279,13 +284,14 @@ the first command and table power settled within 1 W of target. The
 independent model settled near 371, 370 and 367 W respectively. A correct
 position for a given table can still leave a steady calibration error.
 The predictor does not change table calibration. The original ride informed
-both models, and this controller comparison needs validation on another ride.
+both models. The [December 27 replay](table-power-2026-12-27.md) checks
+the same models on a second recording from develop.
 
 The separate meter regression loads the same table and sends 1 Hz power
 and cadence packets. Five synthetic 135 → 355 W transitions with increasing
 cadence surges reduced the worst continuous simulated crank peak from
-482 to 440 W. The largest delivered 1 Hz meter report during the same
-seven-second windows fell from 469 to 412 W. The test checks recovery
+478 to 440 W. The largest delivered 1 Hz meter report during the same
+seven-second windows fell from 467 to 417 W. The test checks recovery
 and verifies that the incoming meter value remains the firmware measurement.
 
 Xtensa `-Os` probes for both release boards put `ErgMode` at 392 bytes

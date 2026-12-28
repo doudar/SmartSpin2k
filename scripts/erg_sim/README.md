@@ -120,19 +120,32 @@ helps catch a lower peak that leaves a rider below target for too long.
 `full_efforts` gives each complete effort equal weight, including the initial
 approach to target. `lowest_mean_w` is the lowest of those effort averages.
 
+Saved-table replays and workouts with either table option use the production
+`SS2KStepper` planner and logical step conversion. The host replaces the RTOS
+and pulse peripheral. It services the queue every 4 ms. A shorter target
+issued at speed still takes time to brake and can require a reversal. Each
+20 ms replay tick samples both positions, processes the firmware inputs and
+then applies that interval's pulses to the bike. `motor_travel_steps` counts
+travel in both directions in logical units, including movement between reports.
+The `motor_model` field identifies the planner in use. Empty-table comparisons
+retain the earlier `component` model and report no pulse total. Neither model
+measures physical slip, radio timing or task scheduling on a device.
+
 ### Test the December 27 ride without refitting
 
 ```sh
 python -m scripts.erg_sim table-ride --holdout --cadence-period 1 --output test/output/table_ride_20261227
-python -m scripts.erg_sim table-ride --holdout --cadence-period 1 --cadence-phase 0.25 --output test/output/table_ride_250ms
+python -m scripts.erg_sim table-ride --holdout --cadence-period 1 --cadence-phase 0.30 --output test/output/table_ride_300ms
 python -m scripts.erg_sim.pedals --holdout --output test/output/pedals_20261227
 ```
 
 Both tools accept `--holdout` to score the [independent recording](../../docs/validation/table-power-2026-12-27.md)
 in full. They use the same sparse table. The bike model stays fixed at the
 December 23 fit. The replay starts at the new ride's first motor position.
-`--cadence-phase` shifts the first simulated CSC packet in seconds. It leaves
-the original recording, target times and rider cadence unchanged.
+`--cadence-phase` shifts the first simulated CSC packet in seconds. The
+simulator rounds acquisition forward to the next tick, so 0.25 s runs at
+0.26 s. At 1 Hz, offsets of 0.00 through 0.98 in steps of 0.02 cover every
+distinct tick. They leave the recording, target times and rider cadence unchanged.
 
 To test another recording, supply `--holdout --log ride.txt --csv recording.csv`
 to `table-ride`. This writes a numeric reference and targets without fitting.

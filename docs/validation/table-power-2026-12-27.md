@@ -24,6 +24,12 @@ the last 150 → 325 W rise. SmartTest read 316.5 W. Assioma cadence rose
 from 90 to 100.3 RPM in four seconds. The frozen bike model predicted
 379 W there. It still missed 32 W of this peak.
 
+Fourteen efforts have complete pedal and cadence readings in the opening
+five seconds. For the six whose cadence rose at most 3 RPM above the last
+pre-step sample, the highest pedal reading averaged 12 W over target.
+For the six with a rise of at least 7 RPM it averaged 49 W over. The
+remaining two fell between those cadence ranges. This is a small sample.
+
 The **largest disagreement** came on a drop at **16:27**, 1.74 seconds
 after the 315 → 150 W command. SmartTest read 189 W and Assioma still
 read 318 W. Both reported 98 RPM. The two device snapshots bracketing
@@ -86,27 +92,55 @@ synthetic CSC packets from the same crank trace. The simulated bike computes
 pedal power separately as the motor moves. The rider's cadence is fixed
 across runs, so this cannot predict how a rider would react to a lighter load.
 
-All entries below are **simulated watts**, develop → forecast, at 1 Hz
-with the first packet at zero. Each column covers ten rising efforts.
+Both builds use the production SS2KStepper planner with a virtual pulse
+queue serviced every 4 ms. The previous component model could stop instantly
+at a revised target inside the braking distance. The planner accounts for
+queued motion, braking and reversal. The bike receives pulses during the
+same 20 ms interval the motor emits them.
+
+All entries below are **simulated watts**, develop → forecast, at 1 Hz.
+Each column covers ten rising efforts. The first packet arrives at time zero.
 
 | Pedal measurement | 315 W target | 325 W target |
 | --- | ---: | ---: |
-| Mean peak in first 5 s | 353.4 → 325.5 | 374.9 → 326.6 |
-| Highest peak in first 5 s | 381 → 358 | 429 → 357 |
-| Mean in seconds 5–10 | 331.2 → 303.7 | 337.8 → 318.0 |
-| Full 30 s mean | 312.0 → 301.6 | 327.6 → 317.9 |
+| Mean peak in first 5 s | 353.5 → 325.8 | 375.1 → 326.7 |
+| Highest peak in first 5 s | 382 → 358 | 430 → 357 |
+| Mean in seconds 5–10 | 331.1 → 303.7 | 337.7 → 318.0 |
+| Full 30 s mean | 312.1 → 301.7 | 327.7 → 318.0 |
 
 Across the ERG section, mean absolute error against target fell from
-14.34 to 13.52 W. The tradeoff is lower work during the short efforts.
-Two 315 W efforts and five 325 W efforts stayed below target throughout
-the first five seconds. Motor travel sampled once per second rose 4.7%.
-Tests cover the peak, recovery and whole effort together.
+14.28 to 13.46 W. One 315 W effort and five 325 W efforts stayed below
+target throughout the first five seconds. Counting pulses in both directions
+shows 196,971 → 209,461 logical steps of travel (+6.3%).
 
-The packet phase matters. With simulated 1 Hz packets starting at 0, 250,
-500 and 750 ms, the worst 325 W peaks were 429, 404, 420 and 429 W on
-develop and 357, 399, 386 and 397 W with the forecast. Mean peaks fell
-at both targets at every phase. The recording does not identify the actual
-packet phase. A ride on the new firmware is needed to verify the change.
+### Sensitivity to packet timing
+
+We shifted the first 1 Hz packet through all 50 offsets from 0 to 980 ms
+on the 20 ms clock. These are repeated simulations of the same twenty
+efforts. At every offset both groups had lower mean and worst peaks with
+the forecast. Of the 1,000 paired peaks, 937 fell, 52 were unchanged and
+11 rose by 1 W. The recording does not identify the real packet offset.
+
+| Across all offsets | 315 W target | 325 W target |
+| --- | ---: | ---: |
+| Mean peak in first 5 s | 353.0 → 328.2 | 374.9 → 333.9 |
+| Highest peak in first 5 s | 382 → 367 | 430 → 416 |
+| Mean in seconds 5–10 | 326.6 → 303.7 | 338.5 → 317.1 |
+| Full 30 s mean | 311.0 → 302.0 | 327.9 → 318.0 |
+
+The forecast reduced mean absolute error against target from 14.20 to
+13.51 W across ERG. It delivered about 9–10 W less over the short efforts
+and increased average motor travel by 8.1%. The regression tests check peak,
+recovery and full effort together. Hardware validation is still needed.
+
+The forecast's highest 325 W peak occurred at **29:58** with offsets
+300–380 ms. At 300 ms the paired result was **420 → 416 W**. The rider's
+cadence rose from 83.5 to 96 RPM in three seconds. Firmware still saw 92 RPM
+and estimated 298 W. Replaying the same pulses at 83.5 RPM from 29:55 gave
+325 W. The model attributes about 68 W to faster rotation at the loaded brake
+and 23 W to acceleration. In the actual recording Assioma read 314 W at 29:58
+and peaked at 362 W one second later. The 411 W recorded peak was the next
+effort. This comparison shows how much the timing can matter.
 
 ## Data and timing
 

@@ -85,6 +85,9 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
     with Bridge(exe, output/"firmware.log", position=firmware_position, lo=config.min_position,
                 hi=config.max_position, sensitivity=sensitivity, min_watts=min_watts, max_watts=max_watts,
                 shift_step=shift_step, homed=homed, packet_ingress=packet_ingress, power_table=power_table, meter_table=meter_table) as bridge:
+        # The timed motor services packets at the start of [now, now+dt)
+        # and returns pulses through the end. Legacy bridges tick at now.
+        end_offset_ms = tick_ms if bridge.motor_model == "SS2KStepper" else 0
         for stamp in range(0, math.ceil(workout.duration*1000), tick_ms):
             now = stamp/1000
             watts, cue = workout.at(now)
@@ -112,17 +115,20 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
             else:
                 held_power, held_cadence = bike.power, bike.cadence
                 fresh = cadence_fresh = fresh_pedal_report
-            result = bridge.tick(1000+stamp, held_power, held_cadence, fresh, command, bike.load,
+            result = bridge.tick(1000+stamp+end_offset_ms, held_power, held_cadence, fresh, command, bike.load,
                                  cadence_fresh=cadence_fresh, resistance=bike.resistance)
             pulses, counter, target, cells, seeking, effective_target, min_step, max_step = result
             record = fresh_pedal_report if table_power else (fresh or asynchronous)
             if record:
-                # bike.position has not yet received this tick's pulses; align the counter with it.
-                lost = (counter-pulses-bike.position)-start_offset
+                # The timed motor has already emitted the upcoming interval.
+                # Report both positions at the instant the rider was sampled.
+                start_counter = counter-pulses
+                lost = (start_counter-bike.position)-start_offset
                 evaluation = bike.filtered if asynchronous and not table_power else bike.power
                 telemetry = ((bridge.table_watts, bridge.table_cadence, bridge.flywheel_f) if table_power
                              else (latest_sampled_power if asynchronous else bike.power, held_power))
-                rows.append((now, watts, evaluation, cadence if asynchronous else bike.cadence, bike.position, counter, target,
+                motor_position = start_counter if end_offset_ms else counter
+                rows.append((now, watts, evaluation, cadence if asynchronous else bike.cadence, bike.position, motor_position, target,
                              cells, seeking, effective_target, min_step, max_step, lost, *telemetry))
                 if planned:
                     callout, desired, index = rider.plan.at(now)
@@ -142,6 +148,7 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
                 if remaining > 0: sleep(remaining)
             if progress and stamp % 60000 == 0: progress(now, workout.duration)
         ingress = bridge.ingress_stats() if packet_ingress else None
+        motor_travel = bridge.motor_travel_steps()
         if ingress is not None and (ingress["processed"] == 0 or ingress["rejected"] or ingress["queue_dropped"]):
             raise RuntimeError(f"Incomplete firmware packet ingestion: {ingress}")
         table = bridge.power_table()
@@ -169,7 +176,7 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
         writer = csv.writer(f); writer.writerow(fields); writer.writerows(rows)
     metadata = {"coverage_level": ("BLE-packet firmware ingestion + FTMS control + virtual motor; no radio or ESP32 scheduler"
                                    if packet_ingress else "native-controller-component; no BLE/DirCon transport"),
-                "packet_ingress_evidence": ingress,
+                "packet_ingress_evidence": ingress, "motor_model": bridge.motor_model, "motor_travel_steps": motor_travel,
                 "power_evaluation_signal": "continuous effective plant output before sensor delay/noise" if asynchronous else "legacy fixed-rate reported sensor power",
                 "sensor_timing": "independent acquisition, quantized forward to integration tick; immutable sample then delivery delay",
                 "connection_events": list(connection_events),

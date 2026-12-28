@@ -285,7 +285,8 @@ class TestTableController(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temp.cleanup)
         cls.folder = Path(cls.temp.name)
-        cls.exe = build(cls.folder/"native", packet_ingress=True)
+        cls.exe = build(cls.folder/"native", packet_ingress=True, timed_stepper=True)
+        cls.component = build(cls.folder/"component", packet_ingress=True)
 
     def run_355_step(self, name, cadence, dropouts=(), period=.25):
         # Synthetic delays and surges exercise events that a one-second
@@ -368,6 +369,10 @@ class TestTableController(unittest.TestCase):
         self.assertLess(scores["position_mae_steps"], 150)
         self.assertLess(scores["estimated_flywheel_mae_f"], 1)
         trace = np.loadtxt(self.folder/"ride/trace.csv", delimiter=",", skiprows=1)
+        # Without slip the bike and the controller must see the same position
+        # at a sample boundary, including during a fast move.
+        np.testing.assert_array_equal(trace[:, 4], trace[:, 5])
+        self.assertGreater(meta["motor_travel_steps"], np.abs(np.diff(trace[:, 4])).sum())
         self.assertTrue(np.all(trace[:18, 4] == PROFILE["start_position"]))
         self.assertGreater(trace[17, 13], 0)
         self.assertGreater(trace[18, 4], trace[17, 4])
@@ -395,27 +400,37 @@ class TestTableController(unittest.TestCase):
         self.assertAlmostEqual(scores["erg_after_5s_by_target"]["355"]["mean_pedals_w"], 355, delta=15)
 
     def test_independent_ride_limits_peaks_without_losing_the_next_five_seconds(self):
+        # Retain the original component-model limits for comparisons with
+        # historical runs, including the unfavorable quarter-second offset.
+        self.check_independent_ride(self.component, "component", {0: (395, 405), .25: (395, 405)})
+
+    def test_independent_ride_with_queued_motor(self):
+        # Develop's worst independent pedal peaks at the corresponding
+        # offsets. The last two catch the forecast's worst 325 and 315 W
+        # efforts over a sweep of all 50 possible 20 ms offsets at 1 Hz.
+        self.check_independent_ride(self.exe, "SS2KStepper", {0: (382, 430), .25: (382, 410),
+                                                             .30: (382, 420), .68: (380, 429)})
+
+    def check_independent_ride(self, exe, motor, limits):
         data, events = load_table_reference(HOLDOUT, holdout=True)
-        # Vary the crank packet clock relative to the recorded target changes.
-        # The second case catches a larger peak on the same cadence trace.
-        for phase in (0, .25):
-            with self.subTest(phase=phase):
-                scores, meta = replay(data, events, PROFILE, TABLE, self.exe, self.folder/f"holdout-{phase}",
+        for phase, ceilings in limits.items():
+            with self.subTest(phase=phase, motor=motor):
+                scores, meta = replay(data, events, PROFILE, TABLE, exe, self.folder/f"holdout-{motor}-{phase}",
                                       cadence_period=1, cadence_phase=phase)
                 self.assertEqual(meta["initial_position_steps"], 9600)
+                self.assertEqual(meta["motor_model"], motor)
                 self.assertEqual(meta["sensor_counts"]["power"]["delivered"], 0)
                 self.assertEqual(meta["sensor_schedules"]["cadence"]["phase_s"], phase)
                 self.assertEqual(scores["segments"], 82)
                 self.assertLess(scores["position_mae_steps"], 110)
                 self.assertLess(scores["modeled_pedals_minus_target"]["mae_w"], 14)
-                # Develop averaged 353/375 W with phase 0 and 353/373 W at
-                # 250 ms. A strategy that simply backs off too far must fail.
-                for target in (315, 325):
+                # A strategy that simply backs off too far must fail.
+                for target, ceiling in zip((315, 325), ceilings):
                     peak = scores["modeled_pedal_peaks_first_5s_by_target"][str(target)]
                     self.assertEqual(peak["efforts"], 10)
                     self.assertLessEqual(peak["peaks_below_target"], 6)
                     self.assertLess(peak["mean_peak_w"], target+25)
-                    self.assertLess(peak["worst_peak_w"], target+80)
+                    self.assertLess(peak["worst_peak_w"], ceiling)
                     recovery = peak["following_5s"]
                     self.assertEqual(recovery["samples"], 50)
                     self.assertAlmostEqual(recovery["mean_w"], target, delta=15)
@@ -426,6 +441,12 @@ class TestTableController(unittest.TestCase):
                     self.assertGreater(peak["full_efforts"]["lowest_mean_w"], target-25)
 
     def test_meter_lookups_across_five_accelerations(self):
+        self.check_meter_lookups(self.component, "component")
+
+    def test_meter_lookups_with_queued_motor(self):
+        self.check_meter_lookups(self.exe, "SS2KStepper")
+
+    def check_meter_lookups(self, exe, motor):
         # An independent CPS meter supplies every watt. Let it establish
         # confidence in the saved table before the first increase.
         cfg = replace(BikeConfig(**PROFILE["bike"]), noise_w=0)
@@ -435,9 +456,10 @@ class TestTableController(unittest.TestCase):
         for start, rise in zip(starts, (8, 11, 14, 17, 20)):
             cadence.extend([[start-.5, 82], [start+1, 82+.4*rise], [start+3, 82+rise], [start+6, 84+rise],
                             [start+12, 82+.75*rise], [start+34.5, 82+.7*rise], [start+41, 82]])
-        trace, meta = run(workout, cfg, self.exe, self.folder/"meter", packet_ingress=True, meter_table=TABLE,
+        trace, meta = run(workout, cfg, exe, self.folder/f"meter-{motor}", packet_ingress=True, meter_table=TABLE,
                           initial_position=11500, sensitivity=3, shift_step=1200, cadence_trace=np.asarray(cadence),
                           power_schedule=SensorSchedule(1), cadence_schedule=SensorSchedule(1))
+        self.assertEqual(meta["motor_model"], motor)
         self.assertEqual(meta["sensor_counts"]["power"]["delivered"], 440)
         self.assertEqual(meta["packet_ingress_evidence"]["final_power_w"], trace[-1, 14])
         self.assertEqual(trace[0, 7], 99)
@@ -449,7 +471,13 @@ class TestTableController(unittest.TestCase):
             np.testing.assert_array_equal(effort[:, 9], 355)
             peaks.append(effort[age < 7, 2].max())
             delivered.append(effort[age < 7, 14].max())
-            self.assertLess(np.abs(effort[(age >= 10) & (age < 12), 2]-355).min(), 10)
+            if motor == "component":
+                self.assertLess(np.abs(effort[(age >= 10) & (age < 12), 2]-355).min(), 10)
+            else:
+                # With braking and reversal, grade the whole recovery and
+                # delivered work, including any time spent below target.
+                self.assertLess(np.abs(effort[age >= 10, 2]-355).mean(), 7)
+                self.assertAlmostEqual(effort[:, 2].mean(), 355, delta=12)
             self.assertLess(np.abs(effort[age >= 12, 2]-355).mean(), 8)
         self.assertLess(np.mean(peaks), 415)
         self.assertLess(max(peaks), 460)

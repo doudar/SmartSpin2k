@@ -191,7 +191,7 @@ def validate_ride(args):
     split = None if args.holdout else profile["identification"]["training_end_s"]
     holdout = (data[:, 0] >= (split or 0)) & (data[:, 2] >= 40)
     pred, baseline = reference_predictions(data, profile)
-    scores, metadata = replay(data, events, profile, args.table, build(args.output/"native", packet_ingress=True),
+    scores, metadata = replay(data, events, profile, args.table, build(args.output/"native", packet_ingress=True, timed_stepper=True),
                               args.output, sensitivity=args.sensitivity, cadence_period=args.cadence_period, cadence_phase=args.cadence_phase)
     report = {"recording": ride_metrics(data), "alignment": alignment if args.holdout else profile.get("alignment"),
               "independent_ride": args.holdout,

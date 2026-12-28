@@ -56,7 +56,7 @@ the difference between estimated and independently modeled power.
 
 Add `--holdout` for the [December 27 ride](validation/table-power-2026-12-27.md)
 using the same sparse table and the frozen December 23 fit. Repeat with
-`--cadence-period 1 --cadence-phase 0.25` to change when the 1 Hz crank reports
+`--cadence-period 1 --cadence-phase 0.30` to change when the 1 Hz crank reports
 arrive relative to the targets. Check the following five seconds and whole
 effort averages alongside peak power.
 
