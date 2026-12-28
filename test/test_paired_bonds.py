@@ -49,6 +49,11 @@ int nvs_commit(int) { return ESP_OK; }
 int nvs_erase_key(int, const char* name) { return slots.erase(name) ? ESP_OK : ESP_ERR_NVS_NOT_FOUND; }
 void mbedtls_platform_zeroize(void* p, size_t n) { memset(p, 0, n); }
 int mbedtls_ct_memcmp(const void* a, const void* b, size_t n) { return memcmp(a, b, n); }
+std::vector<std::pair<int, int>> logged;
+namespace EventLog {
+enum class Event { PairingAdded, PairingRemoved };
+bool record(Event event, uint8_t detail = 0) { logged.push_back({int(event), detail}); return true; }
+}
 @DEFINITIONS@
 struct Session { Bond bond; };
 struct Peer { Session* secret; };
@@ -82,7 +87,9 @@ int main() {
   failWrite = true;
   assert(perform(BondOp::Save, 9) == error && slots == before && peers[0].secret);
   failWrite = false;
+  assert(logged.size() == 8);  // Eight saves; a failed one is not a pairing.
   assert(perform(BondOp::Save, 9) == ok && slots.size() == 8);
+  assert(logged.size() == 10 && logged[8] == std::make_pair(1, 1) && logged[9] == std::make_pair(0, 0));
   assert(!peers[0].secret && peers[1].secret && !peers[2].secret);
   assert(perform(BondOp::Read, 2) == unknown && perform(BondOp::Touch, 2) == unknown);
   for (int id : {1, 3, 4, 5, 6, 7, 8, 9}) assert(perform(BondOp::Read, id) == ok);

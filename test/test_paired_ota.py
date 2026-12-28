@@ -60,6 +60,7 @@ int esp_ota_set_boot_partition(const esp_partition_t*);
             cpp = path/'test.cpp'
             cpp.write_text(r"""
 #include "SettingsUpdate.h"
+#include "EventLog.h"
 #include "Main.h"
 #include "esp_ota_ops.h"
 #include "ss2k_protocol.h"
@@ -67,9 +68,11 @@ int esp_ota_set_boot_partition(const esp_partition_t*);
 #include <cassert>
 #include <cstring>
 using Bytes=std::vector<uint8_t>;
+bool live=false, booted=false;
+int installs=0;
+bool EventLog::record(Event event,uint8_t){assert(event==Event::FirmwareInstalled && booted);++installs;return true;}
 Device device; Device* ss2k=&device;
 esp_partition_t partition{8192}; Bytes flash;
-bool live=false, booted=false;
 uint32_t tickCount=0;
 uint32_t millis() { return tickCount; }
 const esp_partition_t* esp_ota_get_next_update_partition(void*) { return &partition; }
@@ -101,6 +104,7 @@ int main() {
  assert(command(finish)[0]==128 && booted && device.rebootFlag && !device.isUpdating && !live);
  device.rebootFlag=false;booted=false;
  Bytes bad=begin();bad[7]^=1;
+ assert(installs==1);
  assert(command(bad)[0]==128);
  assert(command(chunk(0,95))[0]==128);
  assert(command(finish)[0]==255 && !booted && !live);
@@ -122,7 +126,7 @@ int main() {
    const auto ack=command(chunk(offset,length));offset+=length;
    assert(ack[0]==128 && (ack[3]+256*ack[4])==offset && flash.size()==offset);
  }
- assert(command(finish)[0]==128 && booted && flash==image && !SettingsUpdate::owns(7));
+ assert(command(finish)[0]==128 && booted && flash==image && !SettingsUpdate::owns(7) && installs==2);
 }
 """)
             compiler=shutil.which('g++')

@@ -11,6 +11,7 @@
 
 #include <ArduinoJson.h>
 #include <LittleFS.h>
+#include <string>
 
 String RuntimeParameters::returnJSON() {
   // Allocate a temporary JsonDocument
@@ -128,17 +129,6 @@ String userParameters::returnJSON() {
 //-- Saves all parameters to LittleFS
 // This is the storage serialisation: it keeps the real password and is never sent to clients.
 void userParameters::saveToLittleFS() {
-  // Delete existing file, otherwise the configuration is appended to the file
-  LittleFS.remove(configFILENAME);
-
-  // Open file for writing
-  SS2K_LOG(CONFIG_LOG_TAG, "Writing File: %s", configFILENAME);
-  File file = LittleFS.open(configFILENAME, FILE_WRITE);
-  if (!file) {
-    SS2K_LOG(CONFIG_LOG_TAG, "Failed to create file");
-    return;
-  }
-
   // Allocate a temporary JsonDocument
   // Don't forget to change the capacity to match your requirements.
   // Use arduinojson.org/assistant to compute the capacity.
@@ -178,8 +168,33 @@ void userParameters::saveToLittleFS() {
   doc["hMax"]          = hMax;
   doc["homingSensitivity"]     = homingSensitivity;
 
-  // Serialize JSON to file
-  if (serializeJson(doc, file) == 0) {
+  std::string json;
+  serializeJson(doc, json);
+
+  // Boot and the app's save-all often save identical settings. Compare first so they don't wear the flash.
+  File saved = LittleFS.open(configFILENAME);
+  if (saved) {
+    std::string current(json.size() + 1, '\0');  // One extra byte detects a longer file.
+    const size_t length = saved.readBytes(&current[0], current.size());
+    saved.close();
+    if (length == json.size() && current.compare(0, length, json) == 0) {
+      SS2K_LOG(CONFIG_LOG_TAG, "Settings unchanged, not writing %s", configFILENAME);
+      return;
+    }
+  }
+
+  // Delete existing file, otherwise the configuration is appended to the file
+  LittleFS.remove(configFILENAME);
+
+  // Open file for writing
+  SS2K_LOG(CONFIG_LOG_TAG, "Writing File: %s", configFILENAME);
+  File file = LittleFS.open(configFILENAME, FILE_WRITE);
+  if (!file) {
+    SS2K_LOG(CONFIG_LOG_TAG, "Failed to create file");
+    return;
+  }
+
+  if (file.write(reinterpret_cast<const uint8_t*>(json.data()), json.size()) != json.size()) {
     SS2K_LOG(CONFIG_LOG_TAG, "Failed to write to file");
   }
   // Close the file

@@ -8,10 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The trainer keeps a short event log across power cycles: pairings added or removed, failed unlocks, WiFi, sensor and UDP logging changes, firmware installs and factory resets. It always holds at least the latest 16 events and writes to flash only when one happens. `scripts/read_event_log.py` reads it from a USB flash dump.
 - Added a cadence-only ride replay for table-powered SmartSpin2k and a host test of an experimental pedal power estimate against Assioma measurements.
 
 ### Changed
 - Fixed cycling speed and cadence readings when BLE event timers or revolution counters roll over. Incomplete packets are ignored.
+
+### Hardware
+
+
+## [26.12.27]
+
+### Added
+
+### Changed
+- Settings are written to flash only when they changed, instead of on every boot and every save.
+- Logging uses about 768 bytes less stack. The Bluetooth task had almost none left when it picked up a saved sensor under heavy load.
 
 ### Hardware
 

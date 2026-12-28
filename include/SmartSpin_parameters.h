@@ -264,6 +264,7 @@ class userParameters {
 
   void setPassword(String pwd) { password = pwd; }
   const char* getPassword() { return password.c_str(); }
+  bool passwordMatches(const String& value) { return password == value; }
   // True when the stored password differs from the factory default; reveals neither value nor length.
   bool isPasswordSet() const { return strcmp(password.c_str(), DEFAULT_PASSWORD) != 0; }
 

@@ -110,7 +110,7 @@ Boot sequence:
 2. Detect hardware revision using the revision pin and ADC values in `include/boards.h`.
 3. Start stepper serial and optional aux serial for Peloton.
 4. Mount LittleFS.
-5. Load and re-save `userConfig`.
+5. Load and re-save `userConfig`. The save migrates older files and is skipped when the contents already match.
 6. Start configured WiFi in STA mode without waiting; unconfigured units wait for credentials over BLE.
 7. Configure GPIO pins.
 8. Initialize LED state; commanded-reboot quiet mode uses RTC memory so true power cycles still show startup blink behavior.
@@ -181,7 +181,7 @@ Persisted user config. Key fields:
 - BLE preferences: connected power meter, heart monitor, remote, found devices.
 - Logging: UDP logging enabled.
 
-Persistence lives in `src/SmartSpin_parameters.cpp` with JSON serialization to `configFILENAME` in LittleFS. For new config fields, update defaults, JSON output, save, load, and custom characteristic handling if the app needs it.
+Persistence lives in `src/SmartSpin_parameters.cpp` with JSON serialization to `configFILENAME` in LittleFS. `saveToLittleFS()` compares the new JSON with the saved file and leaves flash alone when they match. For new config fields, update defaults, JSON output, save, load, and custom characteristic handling if the app needs it.
 
 ### `SS2K`
 
@@ -364,6 +364,8 @@ The giant switch in `BLE_ss2kCustomCharacteristic::process()` maps variable IDs 
 The WiFi password is write-only. `returnJSON()` is the client serialization (`0x31` snapshot): it always carries `"password": ""` plus `passwordSet` (stored value differs from `DEFAULT_PASSWORD`), because older web pages/apps copy the `password` key into their field and re-save it. Only `saveToLittleFS()` writes the real value; never add a secret to `returnJSON()`. Reads of `0x13` and its write responses succeed with no value (no echo), empty password writes (BLE/DirCon) keep the stored one, the password has no change notification, and the `CUSTOM_CHAR_DEBUG` dump omits its payload. IDs `0x01` and `0x11` are retired (error; never reuse). `0x36` is the read-only capability report (`version, LE32 bits`); add a bit there for client-visible protocol changes instead of having apps test version strings. `test_settings_client_json.py` and `test_custom_characteristic_secrets.py` cover this.
 
 Both transports enter `PairedSettings::receive()`. BLE callbacks enqueue on a bounded queue and the maintenance task drains it even during OTA. Connection generations and explicit DirCon disconnects invalidate connection-specific sessions. Reads, writes, scan results, logs, and snapshot chunks use per-peer encryption. Keep all secret-bearing values off the shared GATT attribute and broadcast path. Use the public SS2kProtocol headers. Update the upstream library first, then update the pinned commit in `platformio.ini`. Firmware streaming lives in `SettingsUpdate.cpp`. Production builds omit the USB-only `SS2K_TEST_PAIR_BUTTONS` fixture.
+
+`src/EventLog.cpp` keeps two 16-entry rings in the `ss2k-events` NVS namespace: `e00`-`e15` for events and `f00`-`f15` for failed unlocks. Each entry is one u64, so an event costs one 32-byte NVS write. Add no periodic or per-ride events. Unpaired clients can cause failed unlocks at will, so those are limited to four writes per boot, then one an hour, plus any held count before a commanded reboot. Setting changes are held in RAM and written once when the settings are saved. Event numbers and the bit layout are stored data and are decoded by `scripts/read_event_log.py`; never renumber them. `test/test_event_log.py` covers this.
 
 When adding a custom characteristic variable:
 
@@ -592,6 +594,8 @@ Use `SS2K_LOG*` macros rather than raw `Serial.printf` unless matching nearby co
 - Serial/log handler.
 - UDP when enabled.
 - BLE custom logging through `BleAppender`.
+
+`LogHandler::writev()` formats into static buffers guarded by `_logBufferMutex`, because it runs on the caller's stack and the 4,096-byte Bluetooth host task has little to spare. Keep them off the stack.
 
 On ESP32-S3, `Serial` is the Arduino core's USB Serial/JTAG `HWCDC`. Its default 100 ms TX timeout makes each write wait up to two seconds when a host is attached but not reading, which stalled the maintenance loop (4 s per log line; web requests timed out). `app_main()` sets `Serial.setTxTimeoutMs(0)` before `Serial.begin()`, so output that does not fit the 256-byte TX buffer is dropped; do not restore a blocking timeout or call `Serial.flush()` (with a zero timeout it discards the buffer). The log handler sends each line and its CRLF as one write so they are kept or dropped together.
 

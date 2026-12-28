@@ -55,11 +55,12 @@ void LogHandler::writev(esp_log_level_t level, const char *module, const char *f
     return;
   }
 
-  char formatString[256];
+  // Static because callers log from small stacks, such as the Bluetooth host task. The mutex guards both buffers.
+  static char formatString[256];
   snprintf(formatString, sizeof(formatString), "[%6lu][%c](%s): %s", millis(), _logLevelToLetter(level), module, format);
 
   const size_t buffer_size = 512;
-  char buffer[buffer_size];
+  static char buffer[buffer_size];
   int written = vsnprintf(buffer, buffer_size, formatString, args);
   if (written < 0) {
     buffer[0] = '\0';
