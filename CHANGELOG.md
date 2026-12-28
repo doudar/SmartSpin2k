@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Hardware
+
+
+## [26.12.28]
+
+### Added
 - The trainer keeps a short event log across power cycles: pairings added or removed, failed unlocks, WiFi, sensor and UDP logging changes, firmware installs and factory resets. It always holds at least the latest 16 events and writes to flash only when one happens. `scripts/read_event_log.py` reads it from a USB flash dump.
 - Added a cadence-only ride replay for table-powered SmartSpin2k and a host test of an experimental pedal power estimate against Assioma measurements.
 
