@@ -1,4 +1,4 @@
-"""Evaluate the 1 Hz pedal estimator against the December Assioma recording."""
+"""Evaluate the 1 Hz pedal estimator against the December Assioma recordings."""
 
 import argparse
 import json
@@ -10,11 +10,11 @@ import numpy as np
 from .bikes import firmware_snapshot, load_ptab, travel_max
 from .bridge import ROOT
 from .calibrate import metrics
-from .reference import align, load_table_reference, read_log
+from .reference import align_table_log, load_table_reference, read_log, table_recording
 
 
 HERE = Path(__file__).resolve().parent
-REFERENCE = ROOT/"test/data/table_power_20261223.csv"
+REFERENCE = table_recording()
 TABLE = HERE/"profiles/tables/peloton_20261223.ptab"
 FIELDS = "relative_ms,position_steps,cadence_rpm,resistance_level,reported_w"
 
@@ -22,7 +22,7 @@ FIELDS = "relative_ms,position_steps,cadence_rpm,resistance_level,reported_w"
 def device_samples(log, data):
     """Keep the original device snapshots. No interpolation of model inputs."""
     status, _ = read_log(log)
-    offset, _ = align(status, data[:, [0, 6, 7]], interpolate=True)
+    offset, _ = align_table_log(status, data[:, [0, 6, 7]])
     stamp = np.rint((status[:, 0]-offset)*1000)
     keep = (stamp >= -1000) & (stamp <= data[-1, 0]*1000)
     return np.column_stack((stamp, status[:, [3, 2, 5, 1]]))[keep].astype(np.int64)
@@ -71,7 +71,7 @@ def predict(exe, table_path, device):
     return np.column_stack((run(device[:, 1]), run(midpoint)[:, 2])), max_age
 
 
-def compare(data, device, predictions, max_age):
+def compare(data, device, predictions, max_age, *, holdout=False):
     """Score the last available device outputs on the unchanged recording clock."""
     tick = np.rint(data[:, 0]*1000).astype(np.int64)
     index = np.searchsorted(device[:, 0], tick, side="right")-1
@@ -81,13 +81,21 @@ def compare(data, device, predictions, max_age):
     observed = np.column_stack((device[:, 4], predictions))[index]
     fresh = started & (age <= max_age)
     paired = fresh & np.isfinite(data[:, 1]) & (observed >= 0).all(axis=1)
-    split = .65*data[-1, 0]
-    held = data[:, 0] >= split
     target, seconds = data[:, 5], data[:, 9]
-    windows = {"whole_ride": paired, "last_35_percent": paired & held,
-               "last_35_percent_first_5s": paired & held & (target > 0) & (seconds < 5),
-               "last_35_percent_after_5s": paired & held & (target > 0) & (seconds >= 5),
-               "all_355w_after_5s": paired & (target == 355) & (seconds >= 5)}
+    split = None if holdout else .65*data[-1, 0]
+    windows = {"whole_ride": paired}
+    if holdout:
+        windows["erg_first_5s"] = paired & (target > 0) & (seconds < 5)
+        windows["erg_after_5s"] = paired & (target > 0) & (seconds >= 5)
+    else:
+        held = paired & (data[:, 0] >= split)
+        windows.update(last_35_percent=held, last_35_percent_first_5s=held & (target > 0) & (seconds < 5),
+                       last_35_percent_after_5s=held & (target > 0) & (seconds >= 5))
+    for watts in np.unique(target[target > 0]):
+        use = paired & (target == watts)
+        if use.sum() >= 100:
+            windows[f"all_{int(watts)}w_first_5s"] = use & (seconds < 5)
+            windows[f"all_{int(watts)}w_after_5s"] = use & (seconds >= 5)
     names = ("reported", "unsmoothed", "brake_lag_only", "predicted", "predicted_from_level")
     scores = {key: {name: metrics(data[use, 1], observed[use, i]) for i, name in enumerate(names)}
               for key, use in windows.items()}
@@ -101,17 +109,20 @@ def compare(data, device, predictions, max_age):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--log", type=Path, help="re-extract the device snapshots from the original December log")
+    parser.add_argument("--holdout", action="store_true", help="score the independent December 27 recording in full")
+    parser.add_argument("--reference", type=Path, help="override the recording and adjacent snapshot file")
+    parser.add_argument("--log", type=Path, help="re-extract the device snapshots from the matching log")
     parser.add_argument("--output", type=Path, default=ROOT/"test/output/predicted_pedals")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    data, _ = load_table_reference(REFERENCE)
-    device_path = REFERENCE.with_suffix(".device.csv")
+    reference = args.reference or table_recording(args.holdout)
+    data, _ = load_table_reference(reference, holdout=args.holdout)
+    device_path = reference.with_suffix(".device.csv")
     if args.log:
         device_path = args.output/"snapshots.csv"
         np.savetxt(device_path, device_samples(args.log, data), fmt="%d", delimiter=",", header=FIELDS, comments="")
     device = load_device(device_path)
-    report, trace = compare(data, device, *predict(build(args.output), TABLE, device))
+    report, trace = compare(data, device, *predict(build(args.output), TABLE, device), holdout=args.holdout)
     payload = json.dumps(report, indent=2, allow_nan=False)
     (args.output/"validation.json").write_text(payload+"\n", encoding="utf-8")
     fields = "time_s,snapshot_age_ms,scored,pedal_w,reported_w,unsmoothed_w,lag_only_w,predicted_w,from_level_w"

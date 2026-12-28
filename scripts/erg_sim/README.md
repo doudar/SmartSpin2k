@@ -117,8 +117,36 @@ worst independent pedal peaks and what firmware saw at the worst peak.
 For steps lasting at least ten seconds, `following_5s` records the mean,
 minimum and mean absolute error during seconds five through ten. This
 helps catch a lower peak that leaves a rider below target for too long.
+`full_efforts` gives each complete effort equal weight, including the initial
+approach to target. `lowest_mean_w` is the lowest of those effort averages.
 
-Run a different workout on this bike using the normal `run` options.
+### Test the December 27 ride without refitting
+
+```sh
+python -m scripts.erg_sim table-ride --holdout --cadence-period 1 --output test/output/table_ride_20261227
+python -m scripts.erg_sim table-ride --holdout --cadence-period 1 --cadence-phase 0.25 --output test/output/table_ride_250ms
+python -m scripts.erg_sim.pedals --holdout --output test/output/pedals_20261227
+```
+
+Both tools accept `--holdout` to score the [independent recording](../../docs/validation/table-power-2026-12-27.md)
+in full. They use the same sparse table. The bike model stays fixed at the
+December 23 fit. The replay starts at the new ride's first motor position.
+`--cadence-phase` shifts the first simulated CSC packet in seconds. It leaves
+the original recording, target times and rider cadence unchanged.
+
+To test another recording, supply `--holdout --log ride.txt --csv recording.csv`
+to `table-ride`. This writes a numeric reference and targets without fitting.
+For the separate estimator test, supply `--holdout --reference path/to/reference.csv`
+and either `--log ride.txt` or the adjacent `reference.device.csv`.
+The default fit still requires continuous SmartTest channels. Holdout mode
+aligns complete SmartTest pairs, preserves missing watts, and allows up to
+three missing crank samples between observations. It leaves motor and heat
+blank across log intervals longer than three seconds. Both bike models
+exclude these gaps and the following five seconds from scoring at recorded positions.
+It needs observed start and end positions and accepts at most ten consecutive
+missing motor seconds.
+
+### Run other workouts with the saved table
 
 ```sh
 python -m scripts.erg_sim run --profile scripts/erg_sim/profiles/peloton_20261223.json --power-table scripts/erg_sim/profiles/tables/peloton_20261223.ptab --sensitivity 3 --output test/output/table_random_attacks

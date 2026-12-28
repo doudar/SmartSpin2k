@@ -17,16 +17,17 @@ from scripts.erg_sim.bikes import load_ptab, profile_from_ptab, travel_max
 from scripts.erg_sim.bridge import Bridge, ROOT, build
 from scripts.erg_sim.calibrate import fit_pedals, metrics, predict_reference
 from scripts.erg_sim.model import Bike, BikeConfig, equilibrium
-from scripts.erg_sim.reference import TABLE_FIELDS, import_table_reference, load_table_reference, read_watt_studio
+from scripts.erg_sim.reference import TABLE_FIELDS, import_table_reference, load_table_reference, read_watt_studio, table_recording
 from scripts.erg_sim.runner import run
 from scripts.erg_sim.sampling import SensorSchedule
-from scripts.erg_sim.table_ride import recorded_workout, replay, ride_metrics, rise_peaks
+from scripts.erg_sim.table_ride import recorded_workout, reference_predictions, replay, ride_metrics, rise_peaks
 from scripts.erg_sim.workout import Segment, Workout
 
 PROFILES = ROOT/"scripts/erg_sim/profiles"
 TABLE = PROFILES/"tables/peloton_20261223.ptab"
 PROFILE = json.loads((PROFILES/"peloton_20261223.json").read_text(encoding="utf-8"))
-REFERENCE = ROOT/"test/data/table_power_20261223.csv"
+REFERENCE = table_recording()
+HOLDOUT = table_recording(True)
 
 
 class TestTableInputs(unittest.TestCase):
@@ -41,6 +42,7 @@ class TestTableInputs(unittest.TestCase):
         self.assertEqual(result["efforts"], 2)
         self.assertEqual(result["worst_peak_w"], 225)
         self.assertEqual(result["following_5s"], {"samples": 5, "mean_w": 195, "min_w": 195, "mae_w": 5})
+        self.assertEqual(result["full_efforts"], {"efforts": 2, "mean_w": 216.25, "lowest_mean_w": 207.5})
 
     def test_sources_alignment_gaps_and_redaction(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -72,10 +74,24 @@ class TestTableInputs(unittest.TestCase):
             self.assertEqual(data[7, 3:6].tolist(), [10012, 14500, 175])
             self.assertEqual(data[7, 8:].tolist(), [99.5, .5])
             self.assertEqual(ride_metrics(data)["table_minus_pedals"]["samples"], 49)
+            log.write_text("\n".join(line for line in lines if not any(
+                f"[{ms}]" in line for ms in (120000, 121000, 122000))), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "gap"):
-                log.write_text("\n".join(line for line in lines if not any(
-                    f"[{ms}]" in line for ms in (105000, 106000, 107000))), encoding="utf-8")
                 import_table_reference(log, ride, cleaned)
+            # A holdout can have independent gaps on each device. Keep the
+            # original clock, and never synthesize reference watts or motion.
+            rows[0][2] = rows[10][4] = ""
+            with ride.open("w", encoding="utf-8-sig", newline="") as stream:
+                csv.writer(stream).writerows([header, *rows])
+            with self.assertRaisesRegex(ValueError, "SmartTest"):
+                import_table_reference(log, ride, cleaned)
+            info = import_table_reference(log, ride, cleaned, holdout=True)
+            self.assertAlmostEqual(info["csv_start_device_seconds"], 105, places=3)
+            self.assertEqual(info["overlap_records"], 45)
+            data, _ = load_table_reference(cleaned, holdout=True)
+            self.assertTrue(np.isnan(data[10, 6]))
+            self.assertTrue(np.isnan(data[15:18, [3, 4, 8]]).all())
+            self.assertEqual(ride_metrics(data)["table_minus_pedals"]["samples"], 48)
             ride.write_text(",".join(header+[header[4]]), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "unique"):
                 read_watt_studio(ride)
@@ -98,6 +114,12 @@ class TestTableInputs(unittest.TestCase):
             data[5, 2] = np.nan
             with self.assertRaisesRegex(ValueError, "crank"):
                 load()
+            self.assertTrue(np.isfinite(load_table_reference(path, holdout=True)[0][:, 2]).all())
+            data[6, 2] = np.nan
+            with self.assertRaisesRegex(ValueError, "crank"):
+                load()
+            with self.assertRaisesRegex(ValueError, "crank"):
+                load_table_reference(path, holdout=True)
             data[:, 1] = np.nan
             with self.assertRaisesRegex(ValueError, "Invalid table"):
                 load()
@@ -111,6 +133,38 @@ class TestTableInputs(unittest.TestCase):
         self.assertEqual(len(workout.segments), 93)  # One lead-in and 92 FTMS targets.
         with self.assertRaisesRegex(ValueError, "No recorded ERG"):
             recorded_workout(np.array([[0, 0]]), len(data))
+
+    def test_independent_ride_scores_the_frozen_bike_without_crossing_a_log_gap(self):
+        with self.assertRaisesRegex(ValueError, "Invalid table"):
+            load_table_reference(HOLDOUT)
+        data, events = load_table_reference(HOLDOUT, holdout=True)
+        self.assertEqual(len(data), 2565)
+        self.assertEqual(np.count_nonzero(events[:, 1]), 82)
+        summary = ride_metrics(data)
+        self.assertEqual(summary["missing_pedal_seconds"], 308)
+        self.assertEqual(summary["missing_table_seconds"], 13)
+        self.assertEqual(summary["missing_motor_seconds"], 10)
+        self.assertEqual(summary["table_minus_pedals"]["samples"], 2249)
+        self.assertAlmostEqual(summary["table_minus_pedals"]["bias_w"], -1.998, places=3)
+        self.assertEqual(summary["largest_gap"]["time_s"], 987)
+        self.assertEqual(summary["highest_observed_pedals"]["time_s"], 1859)
+        self.assertEqual(summary["highest_observed_pedals"]["pedal_w"], 411)
+        sustained = summary["erg_after_5s_by_target"]["330"]
+        self.assertEqual(sustained["samples"], 258)
+        self.assertAlmostEqual(sustained["bias_w"], -10.95, places=2)
+        predicted, simple = reference_predictions(data, PROFILE)
+        np.testing.assert_array_equal(np.flatnonzero(np.isnan(data[:, 3])), np.arange(155, 165))
+        for signal in (predicted, simple):
+            np.testing.assert_array_equal(np.flatnonzero(np.isnan(signal)), np.arange(155, 170))
+        score = metrics(data[:, 1], predicted)
+        self.assertEqual(score["samples"], 2248)
+        self.assertLess(score["mae_w"], 6.5)
+        self.assertLess(score["mae_w"], .75*metrics(data[:, 1], simple)["mae_w"])
+        self.assertLess(abs(score["bias_w"]), 1)
+        # No Assioma watts, controller outputs, commands, targets or logged
+        # heat may initialize the model or patch holes in either brake curve.
+        data[:, [1, 4, 5, 6, 7, 8, 9]] = 999
+        np.testing.assert_allclose(reference_predictions(data, PROFILE), [predicted, simple])
 
     def test_sparse_export_preserves_grid_and_missing_positions(self):
         table = load_ptab(TABLE)
@@ -339,6 +393,37 @@ class TestTableController(unittest.TestCase):
         self.assertLess(scores["firmware_minus_modeled_pedals_first_5s"]["mae_w"], 23)
         self.assertLess(scores["modeled_pedals_minus_target"]["mae_w"], 12.3)
         self.assertAlmostEqual(scores["erg_after_5s_by_target"]["355"]["mean_pedals_w"], 355, delta=15)
+
+    def test_independent_ride_limits_peaks_without_losing_the_next_five_seconds(self):
+        data, events = load_table_reference(HOLDOUT, holdout=True)
+        # Vary the crank packet clock relative to the recorded target changes.
+        # The second case catches a larger peak on the same cadence trace.
+        for phase in (0, .25):
+            with self.subTest(phase=phase):
+                scores, meta = replay(data, events, PROFILE, TABLE, self.exe, self.folder/f"holdout-{phase}",
+                                      cadence_period=1, cadence_phase=phase)
+                self.assertEqual(meta["initial_position_steps"], 9600)
+                self.assertEqual(meta["sensor_counts"]["power"]["delivered"], 0)
+                self.assertEqual(meta["sensor_schedules"]["cadence"]["phase_s"], phase)
+                self.assertEqual(scores["segments"], 82)
+                self.assertLess(scores["position_mae_steps"], 110)
+                self.assertLess(scores["modeled_pedals_minus_target"]["mae_w"], 14)
+                # Develop averaged 353/375 W with phase 0 and 353/373 W at
+                # 250 ms. A strategy that simply backs off too far must fail.
+                for target in (315, 325):
+                    peak = scores["modeled_pedal_peaks_first_5s_by_target"][str(target)]
+                    self.assertEqual(peak["efforts"], 10)
+                    self.assertLessEqual(peak["peaks_below_target"], 6)
+                    self.assertLess(peak["mean_peak_w"], target+25)
+                    self.assertLess(peak["worst_peak_w"], target+80)
+                    recovery = peak["following_5s"]
+                    self.assertEqual(recovery["samples"], 50)
+                    self.assertAlmostEqual(recovery["mean_w"], target, delta=15)
+                    self.assertGreater(recovery["min_w"], target-45)
+                    self.assertLess(recovery["mae_w"], 17)
+                    self.assertEqual(peak["full_efforts"]["efforts"], 10)
+                    self.assertAlmostEqual(peak["full_efforts"]["mean_w"], target, delta=15)
+                    self.assertGreater(peak["full_efforts"]["lowest_mean_w"], target-25)
 
     def test_meter_lookups_across_five_accelerations(self):
         # An independent CPS meter supplies every watt. Let it establish

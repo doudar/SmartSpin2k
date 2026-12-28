@@ -7,6 +7,11 @@ from pathlib import Path
 import numpy as np
 
 
+def table_recording(holdout=False):
+    day = "20261227" if holdout else "20261223"
+    return Path(__file__).resolve().parents[2]/"test/data"/f"table_power_{day}.csv"
+
+
 def read_log(path, *, temperature=False):
     status, events = [], []
     for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
@@ -56,6 +61,13 @@ def read_fit(path):
     return data
 
 
+def _log_coverage(stamps, samples):
+    """Keep exact millisecond observations at both edges of a long gap."""
+    right = np.clip(np.searchsorted(stamps, samples), 1, len(stamps)-1)
+    lo, hi = stamps[right-1], stamps[right]
+    return (hi-lo <= 3+1e-9) | (np.abs(lo-samples) < 1e-9) | (np.abs(hi-samples) < 1e-9)
+
+
 def align(log, fit, *, interpolate=False):
     """Find constant clock offset from shared watts/cadence; refine to 50 ms."""
     base = log[0, 0]
@@ -67,14 +79,17 @@ def align(log, fit, *, interpolate=False):
         return log[idx, 1:3]
 
     # At least 80% overlap; reject unrelated activity files below.
-    def score(offset):
-        ft = fit[:, 0] + offset
+    def overlap(ft):
         valid = (ft >= lt[0]) & (ft <= lt[-1])
         if interpolate:
             # A missing log interval should not pull the best match onto
             # another repetition of the workout. Check coverage after fitting.
-            right = np.clip(np.searchsorted(lt, ft), 1, len(lt)-1)
-            valid &= (lt[right]-lt[right-1] <= 3) | (lt[right] == ft)
+            valid &= _log_coverage(lt, ft)
+        return valid
+
+    def score(offset):
+        ft = fit[:, 0] + offset
+        valid = overlap(ft)
         if valid.sum() < 0.8 * min(len(log), len(fit)):
             return float("inf")
         error = fit[valid, 1:3] - observation(ft[valid])
@@ -85,7 +100,7 @@ def align(log, fit, *, interpolate=False):
     if not np.isfinite(score(offset)):
         raise ValueError("Insufficient overlap for log alignment")
     ft = fit[:, 0] + offset
-    valid = (ft >= 0) & (ft <= lt[-1])
+    valid = overlap(ft)
     corr = float(np.corrcoef(fit[valid, 1], observation(ft[valid])[:, 0])[0, 1])
     if not np.isfinite(corr) or corr < .85:
         raise ValueError(f"Log alignment unreliable: power correlation {corr:.3f}")
@@ -97,7 +112,7 @@ FIELDS = ["time_s", "power_w", "cadence_rpm", "position_steps", "command_steps",
 TABLE_FIELDS = ["time_s", "pedal_w", "pedal_rpm", "position_steps", "command_steps", "table_w", "table_rpm", "flywheel_f"]
 
 
-def read_watt_studio(path):
+def read_watt_studio(path, *, holdout=False):
     """One row per second. Never substitute a different power source or zero for missing pedals."""
     channels = ("Seconds", "Assioma [ANT+] · Power (W)", "Assioma [ANT+] · Cadence (rpm)",
                 "SmartTest [DirCon] · Power (W)", "SmartTest [DirCon] · FTMS Cadence (rpm)")
@@ -114,28 +129,38 @@ def read_watt_studio(path):
             samples.append([float(row[i]) if row[i].strip() else np.nan for i in indices])
     data = np.asarray(samples)
     if (len(data) < 2 or data[0, 0] != 0 or not np.all(np.diff(data[:, 0]) == 1) or
-            not np.all(np.isfinite(data[:, 3:])) or np.isinf(data).any()):
+            (not holdout and not np.all(np.isfinite(data[:, 3:]))) or np.isinf(data).any()):
         raise ValueError("Need continuous one-second timestamps and SmartTest channels")
     return data
 
 
-def import_table_reference(log_path, csv_path, output):
-    status, events = read_log(log_path, temperature=True)
-    ride = read_watt_studio(csv_path)
+def align_table_log(status, shared):
     # Align the same instrument across files. Never time-shift the two power
     # streams relative to each other to improve their agreement.
-    offset, info = align(status, ride[:, [0, 3, 4]], interpolate=True)
+    complete = np.isfinite(shared).all(axis=1)
+    if complete.sum() < .8*len(shared):
+        raise ValueError("Insufficient SmartTest power and cadence for clock alignment")
+    return align(status, shared[complete], interpolate=True)
+
+
+def import_table_reference(log_path, csv_path, output, *, holdout=False):
+    status, events = read_log(log_path, temperature=True)
+    ride = read_watt_studio(csv_path, holdout=holdout)
+    offset, info = align_table_log(status, ride[:, [0, 3, 4]])
     info["csv_start_device_seconds"] = info.pop("fit_start_device_seconds")
-    time = ride[:, 0]+offset
+    time = np.round(ride[:, 0]+offset, 3)  # The log clock is in integer milliseconds.
     if time[0] < status[0, 0] or time[-1] > status[-1, 0] or np.any(np.diff(events[:, 0]) < 0):
         raise ValueError("Need full log coverage and ordered FTMS events")
     # Include both interpolation anchors at the edges of the recording.
     first = np.searchsorted(status[:, 0], time[0], side="right")-1
     last = np.searchsorted(status[:, 0], time[-1])
-    max_gap = float(np.diff(status[first:last+1, 0]).max())
-    if max_gap > 3:
+    max_gap = round(float(np.diff(status[first:last+1, 0]).max()), 3)
+    if max_gap > 3 and not holdout:
         raise ValueError("Log gap too long for motor position interpolation")
     position, command, heat = [np.interp(time, status[:, 0], status[:, col]) for col in (3, 4, 6)]
+    # Do not label motion between widely separated snapshots as observed.
+    missing = ~_log_coverage(status[:, 0], time)
+    position[missing] = command[missing] = heat[missing] = np.nan
     data = np.column_stack((ride[:, :3], position, command, ride[:, 3:], heat))
     # Preserve missing pedal rows and relative time. Discard HR, addresses,
     # absolute timestamps, free text and unrelated sensors.
@@ -148,21 +173,27 @@ def import_table_reference(log_path, csv_path, output):
     return info
 
 
-def load_table_reference(path):
+def load_table_reference(path, *, holdout=False):
     """Return one-second measurements with target and age, plus the full command timeline."""
     with Path(path).open(encoding="utf-8-sig") as stream:
         if stream.readline().rstrip() != ",".join(TABLE_FIELDS):
             raise ValueError("Unexpected table ride columns")
         data = np.genfromtxt(stream, delimiter=",", loose=False)
     if (data.ndim != 2 or data.shape[1] != len(TABLE_FIELDS) or data[0, 0] != 0 or
-            not np.all(np.diff(data[:, 0]) == 1) or not np.all(np.isfinite(data[:, 3:7])) or
+            not np.all(np.diff(data[:, 0]) == 1) or (not holdout and not np.all(np.isfinite(data[:, 3:7]))) or
             np.isinf(data).any() or not np.isfinite(data[:, 1]).any() or (data[:, [2, 6]] < 0).any()):
         raise ValueError("Invalid table ride reference")
+    if holdout:
+        motor = data[np.isfinite(data[:, 3]), 0]
+        if (not len(motor) or motor[0] != 0 or motor[-1] != data[-1, 0] or np.diff(motor).max() > 11 or
+                not np.isfinite(data[:, [1, 5]]).all(axis=1).any()):
+            raise ValueError("Need paired power and motor coverage with at most ten missing seconds")
     # Fill only short, bracketed gaps in the crank input. The independent
     # pedal watt column remains untouched for all fitting and scoring.
     good = np.isfinite(data[:, 2])
-    if not good[0] or not good[-1] or np.diff(data[good, 0]).max() > 3:
-        raise ValueError("Missing crank cadence at boundary or for more than two seconds")
+    max_missing = 3 if holdout else 2
+    if not good[0] or not good[-1] or np.diff(data[good, 0]).max() > max_missing+1:
+        raise ValueError(f"Missing crank cadence at boundary or for more than {max_missing} seconds")
     data[~good, 2] = np.interp(data[~good, 0], data[good, 0], data[good, 2])
     with Path(path).with_suffix(".targets.csv").open(encoding="utf-8-sig") as stream:
         if stream.readline().rstrip() != "time_s,target_w":

@@ -53,6 +53,13 @@ the firmware's motor commands, positions and power estimates stay unchanged.
 Use `--cadence-period 1` to reproduce the 1 Hz test. The report includes
 first-five-second pedal peaks, the firmware readings at the worst peak, and
 the difference between estimated and independently modeled power.
+
+Add `--holdout` for the [December 27 ride](validation/table-power-2026-12-27.md)
+using the same sparse table and the frozen December 23 fit. Repeat with
+`--cadence-period 1 --cadence-phase 0.25` to change when the 1 Hz crank reports
+arrive relative to the targets. Check the following five seconds and whole
+effort averages alongside peak power.
+
 For workouts with a power meter, `run --meter-table bike.ptab` loads the
 table for ERG lookups and sends simulated Cycling Power and CSC packets.
 See the [simulator instructions](../scripts/erg_sim/README.md#replay-the-december-23-peloton-table-ride)

@@ -12,7 +12,7 @@ except ModuleNotFoundError as exc:
 
 from scripts.erg_sim import pedals
 from scripts.erg_sim.bridge import ROOT
-from scripts.erg_sim.reference import load_table_reference
+from scripts.erg_sim.reference import load_table_reference, table_recording
 
 
 class TestPredictedPedals(unittest.TestCase):
@@ -128,6 +128,28 @@ int main() {
         pred, _ = pedals.predict(self.exe, pedals.TABLE, data)
         np.testing.assert_array_equal(pred[:, :3], self.pred[:100, :3])
         self.assertGreater(np.abs(pred[:, 3]-self.pred[:100, 3]).max(), 30)
+
+    def test_unchanged_estimator_on_independent_device_samples(self):
+        path = table_recording(True)
+        data, _ = load_table_reference(path, holdout=True)
+        device = pedals.load_device(path.with_suffix(".device.csv"))
+        pred, age = pedals.predict(self.exe, pedals.TABLE, device)
+        report, trace = pedals.compare(data, device, pred, age, holdout=True)
+        self.assertIsNone(report["training_end_s"])
+        self.assertEqual(report["snapshots"], 2533)
+        self.assertEqual(report["missing_device_with_pedals"], 5)
+        self.assertTrue(np.isnan(trace[156:165, 4:]).all())
+        scores = report["scores"]
+        whole = scores["whole_ride"]
+        self.assertEqual(whole["predicted"]["samples"], 2243)
+        self.assertLess(whole["predicted"]["mae_w"], whole["reported"]["mae_w"])
+        self.assertLess(whole["predicted"]["p95_absolute_error_w"], whole["reported"]["p95_absolute_error_w"])
+        for target in (315, 325):
+            rising = scores[f"all_{target}w_first_5s"]
+            self.assertGreater(rising["predicted"]["samples"], 40)
+            self.assertLess(rising["predicted"]["mae_w"], .85*rising["reported"]["mae_w"])
+            self.assertLess(rising["predicted"]["mae_w"], rising["brake_lag_only"]["mae_w"])
+        self.assertEqual(scores["all_330w_after_5s"]["predicted"]["samples"], 258)
 
     def test_device_only_replay_against_assioma(self):
         report, _ = pedals.compare(self.data, self.device, self.pred, self.age)

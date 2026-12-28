@@ -221,7 +221,7 @@ def plot_table_ride(output, data, prediction, baseline, split):
     import numpy as np
 
     t, pedal, smart = data[:, 0], data[:, 1], data[:, 6]
-    valid = (t >= split) & np.isfinite(pedal) & (data[:, 2] >= 40)
+    valid = (t >= (split or 0)) & np.isfinite(pedal) & np.isfinite(smart) & (data[:, 2] >= 40)
     peak = int(np.argmax(np.where(valid, np.abs(smart-pedal), -1)))
     start, end = max(0, peak-15), min(len(t)-1, peak+45)
     window = slice(start, end+1)
@@ -231,7 +231,8 @@ def plot_table_ride(output, data, prediction, baseline, split):
     full, measured, model = [fig.add_subplot(cell) for cell in (grid[0, :], grid[1, 0], grid[1, 1])]
     full.plot(t/60, pedal, color=ink, lw=.8, label="Assioma pedals")
     full.plot(t/60, smart, color=blue, lw=1, label="SmartTest table power")
-    full.axvline(split/60, color=green, ls="--", label="Start of model holdout")
+    if split is not None:
+        full.axvline(split/60, color=green, ls="--", label="Start of model holdout")
     full.axvspan(t[start]/60, t[end]/60, color=orange, alpha=.13, label="Detail below")
     full.set(xlabel="Ride time (min)", xlim=(0, t[-1]/60))
     full.set_title("SmartTest and Assioma  /  One-second readings", loc="left", color=ink, fontweight="bold", pad=12)
