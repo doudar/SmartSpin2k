@@ -9,6 +9,7 @@
 #include "BLE_Common.h"
 #include "BLE_Device_Identity.h"
 #include "BLE_Fitness_Machine_Service.h"
+#include "FtmsHoming.h"
 #include "SS2KLog.h"
 #include "ByteUtils.h"
 
@@ -799,6 +800,15 @@ void SpinBLEClient::postConnect() {
           } else {
             SS2K_LOG(BLE_CLIENT_LOG_TAG, "FTMS Resistance Range characteristic unavailable or unreadable");
           }
+          if (FtmsHoming::reportsLevelsWithoutRange(adevName.c_str())) {
+            rtConfig->resistance.setMin(1);
+            rtConfig->resistance.setMax(100);
+            SS2K_LOG(BLE_CLIENT_LOG_TAG, "FTMS Resistance Range: using the console's 1->100 levels for %s", _BLEd.uniqueName.c_str());
+          }
+          _BLEd.reportsResistance =
+              FtmsHoming::reportsKnobResistance(adevName.c_str(), fitnessService->getCharacteristic(FITNESSMACHINECONTROLPOINT_UUID) != nullptr,
+                                                rtConfig->resistance.getMin(), rtConfig->resistance.getMax());
+          SS2K_LOG(BLE_CLIENT_LOG_TAG, "Bike-reported resistance %s for %s", _BLEd.reportsResistance ? "enabled" : "not used", _BLEd.uniqueName.c_str());
         }
       }
     }
@@ -1193,6 +1203,7 @@ void SpinBLEAdvertisedDevice::clearState(bool resetAdvertisedDevice) {
   standalonePowerMeter = false;
   isRemote           = false;
   isGrupetto         = false;
+  reportsResistance  = false;
   doConnect          = false;
   isPostConnected    = false;
   batt               = Measurement();

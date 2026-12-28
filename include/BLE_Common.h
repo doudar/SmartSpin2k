@@ -156,6 +156,7 @@ class SpinBLEAdvertisedDevice {
   bool standalonePowerMeter = false;
   bool isRemote        = false;
   bool isGrupetto      = false;
+  bool reportsResistance = false;  // FTMS Indoor Bike Data carries the real knob level.
   bool doConnect       = false;
   bool isPostConnected = false;
   unsigned long lastDataUpdateTime = 0;  // Reset disconnect detection timestamp

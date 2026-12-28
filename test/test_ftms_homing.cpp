@@ -325,6 +325,13 @@ void TestFtmsHoming::test_wrong_direction_stops_motor() {
   TEST_ASSERT_TRUE(FtmsHoming::supportsRange(1, 99));
   TEST_ASSERT_FALSE(FtmsHoming::supportsRange(0, 10));
   TEST_ASSERT_FALSE(FtmsHoming::supportsRange(2, 98));
+  // A VeloCore has no range characteristic or control point; its level is the knob's.
+  TEST_ASSERT_TRUE(FtmsHoming::reportsLevelsWithoutRange("C9/C10-1234"));
+  TEST_ASSERT_FALSE(FtmsHoming::reportsLevelsWithoutRange("IC Bike"));
+  TEST_ASSERT_TRUE(FtmsHoming::reportsKnobResistance("C9/C10-1234", false, 1, 100));
+  TEST_ASSERT_FALSE(FtmsHoming::reportsKnobResistance("C9/C10-1234", false, 0, 0));
+  TEST_ASSERT_FALSE(FtmsHoming::reportsKnobResistance("KICKR CORE", true, 0, 100));
+  TEST_ASSERT_FALSE(FtmsHoming::reportsKnobResistance("IC Bike", false, 1, 100));
 }
 
 void TestFtmsHoming::test_delayed_crossing_after_stop() {
