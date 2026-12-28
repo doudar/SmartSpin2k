@@ -81,23 +81,30 @@ def recorded_workout(events, duration):
 
 
 def rise_peaks(trace, events):
-    """One independent pedal peak per upward step with a full five-second window."""
+    """Check both the initial pedal peak and the following dip on upward steps."""
     groups = {}
     for i in range(1, len(events)):
         start, target = events[i]
-        if not 0 < events[i-1, 1] < target or (i+1 < len(events) and events[i+1, 0] < start+5):
+        end = events[i+1, 0] if i+1 < len(events) else np.inf
+        if not 0 < events[i-1, 1] < target or end < start+5:
             continue
-        left, right = np.searchsorted(trace[:, 0], [start, start+5])
+        left, right, stop = np.searchsorted(trace[:, 0], [start, start+5, start+10])
         window = trace[left:right]
         if len(window) != 5 or not np.all(window[:, 1] == target):
             continue
-        groups.setdefault(str(int(target)), []).append(window[np.argmax(window[:, 2])])
+        peaks, recovery = groups.setdefault(str(int(target)), ([], []))
+        peaks.append(window[np.argmax(window[:, 2])])
+        if end >= start+10 and stop-right == 5 and np.all(trace[right:stop, 1] == target):
+            recovery.extend(trace[right:stop, 2])
     scores = {}
-    for target, peaks in groups.items():
+    for target, (peaks, recovery) in groups.items():
         worst = max(peaks, key=lambda row: row[2])
         scores[target] = {"efforts": len(peaks), "mean_peak_w": float(np.mean([row[2] for row in peaks])),
                           "worst_peak_w": float(worst[2]), "time_s": int(worst[0]), "firmware_at_peak_w": float(worst[13]),
                           "cadence_at_peak_rpm": float(worst[3]), "firmware_cadence_at_peak_rpm": float(worst[14])}
+        if recovery:
+            scores[target]["following_5s"] = {"samples": len(recovery), "mean_w": float(np.mean(recovery)),
+                                               "min_w": float(min(recovery)), "mae_w": float(np.mean(np.abs(np.asarray(recovery)-int(target))))}
     return scores
 
 

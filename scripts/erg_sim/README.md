@@ -114,6 +114,9 @@ The `controller_replay` section reports the error between firmware and
 modeled pedals. `modeled_pedal_peaks_first_5s_by_target` groups upward
 steps with a full five-second window. Each entry includes the mean and
 worst independent pedal peaks and what firmware saw at the worst peak.
+For steps lasting at least ten seconds, `following_5s` records the mean,
+minimum and mean absolute error during seconds five through ten. This
+helps catch a lower peak that leaves a rider below target for too long.
 
 Run a different workout on this bike using the normal `run` options.
 

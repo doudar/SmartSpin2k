@@ -284,8 +284,9 @@ both models, and this controller comparison needs validation on another ride.
 The separate meter regression loads the same table and sends 1 Hz power
 and cadence packets. Five synthetic 135 → 355 W transitions with increasing
 cadence surges reduced the worst continuous simulated crank peak from
-482 to 440 W. This test also checks recovery and that the incoming meter
-value remains the firmware measurement.
+482 to 440 W. The largest delivered 1 Hz meter report during the same
+seven-second windows fell from 469 to 412 W. The test checks recovery
+and verifies that the incoming meter value remains the firmware measurement.
 
 Xtensa `-Os` probes for both release boards put `ErgMode` at 392 bytes
 (+16 once at boot), including 12 bytes of predictor state. The BLE client

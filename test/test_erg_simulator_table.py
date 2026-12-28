@@ -20,7 +20,7 @@ from scripts.erg_sim.model import Bike, BikeConfig, equilibrium
 from scripts.erg_sim.reference import TABLE_FIELDS, import_table_reference, load_table_reference, read_watt_studio
 from scripts.erg_sim.runner import run
 from scripts.erg_sim.sampling import SensorSchedule
-from scripts.erg_sim.table_ride import recorded_workout, replay, ride_metrics
+from scripts.erg_sim.table_ride import recorded_workout, replay, ride_metrics, rise_peaks
 from scripts.erg_sim.workout import Segment, Workout
 
 PROFILES = ROOT/"scripts/erg_sim/profiles"
@@ -30,6 +30,18 @@ REFERENCE = ROOT/"test/data/table_power_20261223.csv"
 
 
 class TestTableInputs(unittest.TestCase):
+    def test_peak_windows_do_not_include_the_next_interval(self):
+        trace = np.zeros((25, 16))
+        trace[:, 0] = np.arange(len(trace))
+        trace[1:6, 1] = trace[9:19, 1] = 200
+        trace[1:6, 2], trace[9:14, 2], trace[14:19, 2] = 225, 220, 195
+        trace[6, 2] = trace[19, 2] = 500
+        events = np.array([[0, 100], [.5, 200], [5.5, 100], [8.5, 200], [18.5, 100]])
+        result = rise_peaks(trace, events)["200"]
+        self.assertEqual(result["efforts"], 2)
+        self.assertEqual(result["worst_peak_w"], 225)
+        self.assertEqual(result["following_5s"], {"samples": 5, "mean_w": 195, "min_w": 195, "mae_w": 5})
+
     def test_sources_alignment_gaps_and_redaction(self):
         with tempfile.TemporaryDirectory() as folder:
             log, ride, cleaned = [Path(folder)/name for name in ("log.txt", "ride.csv", "clean.csv")]
@@ -270,12 +282,21 @@ class TestTableController(unittest.TestCase):
                 self.assertAlmostEqual(trace[-1, 13], 135, delta=10)
 
     def test_steady_cadence_lands_at_the_requested_table_watts(self):
-        trace, _ = self.run_355_step("steady", [[0, 95], [50, 95]], period=1)
-        # Steady-state firmware watts test the internal consistency of the
-        # table. The independent bike model has its own calibration.
-        hold = trace[(trace[:, 0] >= 22) & (trace[:, 0] < 35)]
-        self.assertLessEqual(np.max(np.abs(hold[:, 13]-355)), 2)
-        np.testing.assert_array_equal(hold[:, 9], 355)
+        for rpm in (84, 90, 95, 100):
+            with self.subTest(rpm=rpm):
+                trace, _ = self.run_355_step(f"steady-{rpm}", [[0, rpm], [50, rpm]], period=1)
+                # The command is visible one motor tick after the FTMS step.
+                move = trace[(trace[:, 0] > 12) & (trace[:, 0] < 15)]
+                first = move[0, 6]
+                self.assertGreater(first, move[0, 4])
+                arrival = np.flatnonzero(move[:, 4] == first)
+                self.assertGreater(len(arrival), 0)
+                np.testing.assert_array_equal(move[:arrival[0]+1, 6], first)
+                # Test consistency with the table. The independent bike model
+                # can still have a different power at this physical position.
+                hold = trace[(trace[:, 0] >= 22) & (trace[:, 0] < 35)]
+                self.assertLessEqual(np.max(np.abs(hold[:, 13]-355)), 2)
+                np.testing.assert_array_equal(hold[:, 9], 355)
 
     def test_full_csc_only_erg_replay(self):
         data, events = load_table_reference(REFERENCE)
@@ -312,6 +333,9 @@ class TestTableController(unittest.TestCase):
         # 525 W. Grade the independent pedals, including the transient.
         self.assertLess(high["mean_peak_w"], 400)
         self.assertLess(high["worst_peak_w"], 470)
+        self.assertEqual(high["following_5s"]["samples"], 75)
+        self.assertLess(high["following_5s"]["mae_w"], 20)
+        self.assertAlmostEqual(high["following_5s"]["mean_w"], 355, delta=10)
         self.assertLess(scores["firmware_minus_modeled_pedals_first_5s"]["mae_w"], 23)
         self.assertLess(scores["modeled_pedals_minus_target"]["mae_w"], 12.3)
         self.assertAlmostEqual(scores["erg_after_5s_by_target"]["355"]["mean_pedals_w"], 355, delta=15)
@@ -332,17 +356,19 @@ class TestTableController(unittest.TestCase):
         self.assertEqual(meta["sensor_counts"]["power"]["delivered"], 440)
         self.assertEqual(meta["packet_ingress_evidence"]["final_power_w"], trace[-1, 14])
         self.assertEqual(trace[0, 7], 99)
-        peaks = []
+        peaks, delivered = [], []
         for start in starts:
             effort = trace[(trace[:, 0] >= start) & (trace[:, 0] < start+35)]
             age = effort[:, 0]-start
             self.assertTrue(effort[age < 5, 8].any())
             np.testing.assert_array_equal(effort[:, 9], 355)
             peaks.append(effort[age < 7, 2].max())
+            delivered.append(effort[age < 7, 14].max())
             self.assertLess(np.abs(effort[(age >= 10) & (age < 12), 2]-355).min(), 10)
             self.assertLess(np.abs(effort[age >= 12, 2]-355).mean(), 8)
         self.assertLess(np.mean(peaks), 415)
         self.assertLess(max(peaks), 460)
+        self.assertLess(max(delivered), 445)
 
     def test_power_is_an_independent_observer(self):
         config = BikeConfig(**PROFILE["bike"])
