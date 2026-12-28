@@ -17,12 +17,14 @@ SensorDataFactory sensorDataFactory;
 
 void collectAndSet(const NimBLEUUID& charUUID, const NimBLEUUID& serviceUUID, const std::string& uniqueName, uint8_t* pData, size_t length) {
   bool isGrupetto = false;
+  bool reportsResistance = false;
   PowerSource source = PowerSource::Bike;
   // Update the timestamp for disconnect detection
   for (size_t i = 0; i < NUM_BLE_DEVICES; i++) {
     if (spinBLEClient.myBLEDevices[i].uniqueName == uniqueName) {
       spinBLEClient.myBLEDevices[i].lastDataUpdateTime = millis();
       isGrupetto = spinBLEClient.myBLEDevices[i].isGrupetto;
+      reportsResistance = spinBLEClient.myBLEDevices[i].reportsResistance;
       if (spinBLEClient.myBLEDevices[i].standalonePowerMeter && charUUID == CYCLINGPOWERMEASUREMENT_UUID && serviceUUID == CYCLINGPOWERSERVICE_UUID)
         source = PowerSource::Meter;
       break;
@@ -109,9 +111,22 @@ void collectAndSet(const NimBLEUUID& charUUID, const NimBLEUUID& serviceUUID, co
 
   // Wired Peloton feedback also drives the resistance limits and edge slowdown,
   // even when a separate BLE power meter supplies watts/cadence.
-  if (sensorData->hasResistance() && (isGrupetto || charUUID == PELOTON_DATA_UUID)) {
-    rtConfig->resistance.setValue(sensorData->getResistance(), false);  // Publish value and real-data flag together.
-    SENSOR_LOG_APPEND(" RS(%d)", sensorData->getResistance() % 1000);
+  // A bike that reports its own knob level over FTMS is used the same way; a level
+  // outside the 0-100 scale is not one, so it is logged and left unpublished.
+  const bool bikeLevel = reportsResistance && charUUID == FITNESSMACHINEINDOORBIKEDATA_UUID;
+  if (sensorData->hasResistance() && (isGrupetto || charUUID == PELOTON_DATA_UUID || bikeLevel)) {
+    const int resistance = sensorData->getResistance();
+    if (!bikeLevel || isGrupetto || (resistance >= 0 && resistance <= 100)) {
+      rtConfig->resistance.setValue(resistance, false);  // Publish value and real-data flag together.
+      SENSOR_LOG_APPEND(" RS(%d)", resistance % 1000);
+    } else {
+      SENSOR_LOG_APPEND(" RS IGNORED(%d)", resistance % 100000);
+      static unsigned long lastIgnoredLog = 0;
+      if (millis() - lastIgnoredLog > 5000) {
+        lastIgnoredLog = millis();
+        SS2K_LOG(BLE_COMMON_LOG_TAG, "Ignoring bike resistance %d outside 0-100", resistance);
+      }
+    }
   }
 
   // adding incline so that i can plot it

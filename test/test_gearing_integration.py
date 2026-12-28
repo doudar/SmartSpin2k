@@ -111,7 +111,7 @@ struct BLE_ss2kCustomCharacteristic { static void notify(int) {} };
 constexpr int BLE_shifterPosition = 6;
 constexpr int LOG_INTERVAL = 1000;
 struct Client {
-  struct Device { std::string uniqueName; uint32_t lastDataUpdateTime = 0; bool isGrupetto = false, standalonePowerMeter = false; };
+  struct Device { std::string uniqueName; uint32_t lastDataUpdateTime = 0; bool isGrupetto = false, reportsResistance = false, standalonePowerMeter = false; };
   Device myBLEDevices[NUM_BLE_DEVICES];
   bool connectedHRM = false, connectedCD = false, connectedPM = false, connectedSpeed = false;
   int32_t forwardedTarget = 0;
@@ -320,6 +320,15 @@ int main() {
     collectAndSet(bike, FITNESSMACHINESERVICE_UUID, "Name-locked Grupetto", nullptr, 0);
     assert(runtime.resistance.getValue() == 63 && !runtime.resistance.getSimulate());
     spinBLEClient.myBLEDevices[0].isGrupetto = false;
+    // A bike that reports its own knob level is used directly, unless the level is off the 0-100 scale.
+    runtime.resistance.setValue(40, true);
+    spinBLEClient.myBLEDevices[0].reportsResistance = true;
+    collectAndSet(bike, FITNESSMACHINESERVICE_UUID, "Name-locked Grupetto", nullptr, 0);
+    assert(runtime.resistance.getValue() == 63 && !runtime.resistance.getSimulate());
+    runtime.resistance.setValue(40, true);
+    collectAndSet(CYCLINGPOWERMEASUREMENT_UUID, CYCLINGPOWERSERVICE_UUID, "Name-locked Grupetto", nullptr, 0);
+    assert(runtime.resistance.getValue() == 40 && runtime.resistance.getSimulate());
+    spinBLEClient.myBLEDevices[0].reportsResistance = false;
   }
   // Serial resistance must not select FTMS homing, even with a BLE meter and
   // an advertised 0..100 resistance range. Test startup and full calibration.

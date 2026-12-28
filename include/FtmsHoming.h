@@ -8,6 +8,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 #include "FtmsCalibration.h"
 #include "ResistanceControl.h"
 
@@ -47,6 +48,17 @@ constexpr int MAX_PROBE_STEP = 600;
 constexpr int REFERENCE_SPEED = 2500;
 
 inline bool supportsRange(int minimum, int maximum) { return minimum >= 0 && minimum <= 1 && maximum >= 99 && maximum <= 100; }
+
+// The Bowflex VeloCore reports its console level (1-100) in Indoor Bike Data
+// but has no Supported Resistance Level Range characteristic to say so.
+inline bool reportsLevelsWithoutRange(const char* name) { return strncmp(name, "C9/C10", 6) == 0; }
+
+// A reported level describes the knob only on a bike that nothing can command
+// over FTMS; a controllable trainer reports its own target instead. Schwinn
+// IC4 ("IC Bike") levels are estimates and keep the position-based path.
+inline bool reportsKnobResistance(const char* name, bool hasControlPoint, int minimum, int maximum) {
+  return !hasControlPoint && strncmp(name, "IC Bike", 7) != 0 && supportsRange(minimum, maximum);
+}
 
 // IO owns the motor and clock. Keeping the search independent of ESP32 hardware
 // allows replay against quantized sensors with delayed 1 Hz reports.
