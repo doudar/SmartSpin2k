@@ -53,17 +53,21 @@ def save_run(output, trace, report, metadata):
             text += [f"- Watt-derived min limit first set: {seconds(tr['first_min_limit_s'])}; final (physical axis): {steps(tr['final_min_limit_physical'])}",
                      f"- Watt-derived max limit first set: {seconds(tr['first_max_limit_s'])}; final (physical axis): {steps(tr['final_max_limit_physical'])}"]
     table_power = "firmware_estimate" in report
+    table_note = "The firmware starts with an empty power table and learns during the ride. "
     if table_power:
+        table_note = f"The firmware used the unchanged table from {metadata['initial_table']}. "
         text += ["", "## Table power", "",
                  "The primary scores compare simulated pedals with requested watts. Only cadence packets reached the firmware. "
                  f"Its own table estimate tracked the target with a full-workout MAE of **{_metric(report['firmware_estimate']['mae_w'])}**. "
                  "Both series are in trace.csv."]
+    elif metadata.get("feedback") == "power meter with CPS and CSC":
+        table_note = f"The firmware starts with {metadata['initial_table']} and learns from measured power. "
+        text += ["", "## Power meter", "",
+                 "Scores use the 1 Hz power packets delivered to the firmware. The trace also includes continuous simulated power at each motor tick."]
     text += ["", "Counts are one per sensor report, not per firmware tick. Episodes group adjacent reports; durations use sample-and-hold. "
              "The plots retain the complete power and error traces. The JSON also contains signed peaks, RMS error, "
              "steady tracking, and time to stay within 20 W for five seconds after each large transition.", "",
-             (f"The firmware used the unchanged table from {metadata['initial_table']}. " if table_power else
-              "The firmware starts with an empty power table and learns during the ride. ") +
-             "Cadence variability and assumed mechanical limits are configurable. This is a software simulation."]
+             table_note + "Cadence variability and assumed mechanical limits are configurable. This is a software simulation."]
     if "power_table" in metadata:
         table = metadata["power_table"]
         text += ["", f"Final table: **{table['supported_cells']}/{table['total_cells']} supported cells**. "
@@ -217,7 +221,7 @@ def plot_table_ride(output, data, prediction, baseline, split):
     import numpy as np
 
     t, pedal, smart = data[:, 0], data[:, 1], data[:, 6]
-    valid = (t >= split) & np.isfinite(pedal) & (data[:, 2] >= 40)
+    valid = (t >= (split or 0)) & np.isfinite(pedal) & np.isfinite(smart) & (data[:, 2] >= 40)
     peak = int(np.argmax(np.where(valid, np.abs(smart-pedal), -1)))
     start, end = max(0, peak-15), min(len(t)-1, peak+45)
     window = slice(start, end+1)
@@ -227,7 +231,8 @@ def plot_table_ride(output, data, prediction, baseline, split):
     full, measured, model = [fig.add_subplot(cell) for cell in (grid[0, :], grid[1, 0], grid[1, 1])]
     full.plot(t/60, pedal, color=ink, lw=.8, label="Assioma pedals")
     full.plot(t/60, smart, color=blue, lw=1, label="SmartTest table power")
-    full.axvline(split/60, color=green, ls="--", label="Start of model holdout")
+    if split is not None:
+        full.axvline(split/60, color=green, ls="--", label="Start of model holdout")
     full.axvspan(t[start]/60, t[end]/60, color=orange, alpha=.13, label="Detail below")
     full.set(xlabel="Ride time (min)", xlim=(0, t[-1]/60))
     full.set_title("SmartTest and Assioma  /  One-second readings", loc="left", color=ink, fontweight="bold", pad=12)

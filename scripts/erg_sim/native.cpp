@@ -43,7 +43,10 @@ void userParameters::saveToLittleFS() {}
 /* VIRTUAL_BLE_DECLARATIONS */
 /* VIRTUAL_FTMS_DECLARATIONS */
 #else
-struct { bool connectedPM = true; } spinBLEClient;
+struct {
+  bool connectedPM = true;
+  struct { bool isFTMS = false; } myBLEDevices[1];
+} spinBLEClient;
 struct { int spinDownFlag = 0; } spinBLEServer;
 #endif
 struct { int dirPin = 0; float homingSensitivityScaler = 1; } currentBoard;
@@ -51,14 +54,53 @@ struct { bool exists(const char*) { return false; } bool remove(const char*) { r
 int commits = 0;
 struct BLE_ss2kCustomCharacteristic { static void notify(int, int) { ++commits; } };
 
-// Pulse generation substitutes for FastAccelStepper only. The position is a
-// commanded step counter, NOT an encoder fed from the Python plant.
+#ifdef SS2K_TIMED_STEPPER
+#include "SS2KStepper.h"
+#include "LogicalStepper.h"
+
+// Run the production planner and queue feeder against the same timed pulse
+// peripheral as the controller tests. A retarget cannot cancel queued pulses
+// or remove the stopping distance of an axis already moving at cruise.
+struct Motor : LogicalStepper<SS2KStepper> {
+  SS2KStepper axis;
+  Motor() {
+    attach(&axis);
+    axis.begin(5, [](uint8_t, uint8_t level) {
+      ss2k_motor::physicalEnabled = !level;
+      return level != 0;
+    });
+    setDirectionPin(6, true);
+    setEnablePin(7);
+    setAcceleration(STEPPER_ACCELERATION);
+  }
+  int32_t targetPosition() const { return axis.plan_.target / pulsesPerStep; }
+  int advance(int ms) {
+    constexpr int serviceMs = 4;
+    const int32_t before = getCurrentPosition();
+    while (ms > 0) {
+      // Keep SS2KStepper::taskEntry's 4 ms service cadence independent of
+      // the outer simulation tick, including partial service periods.
+      const int phase = nowMs % serviceMs;
+      if (phase == 0) axis.service();
+      const int dt = std::min(ms, serviceMs - phase);
+      axis.queue_.consume(dt * (StepperPlan::clockHz / 1000));
+      nowMs += dt;
+      ms -= dt;
+    }
+    return getCurrentPosition() - before;
+  }
+} motor;
+void vTaskDelay(uint32_t ms) { motor.advance(ms); }
+#else
+// Keep the original component model for historical empty-table comparisons.
 struct Motor {
   double position = 0, velocity = 0;
   int32_t target = 0;
   double speed = DEFAULT_STEPPER_SPEED;
   bool enabled = true;
   int32_t getCurrentPosition() const { return std::lround(position); }
+  int32_t targetPosition() const { return target; }
+  void setSpeedInHz(uint32_t value) { speed = value; }
   bool isRunning() const { return std::abs(position-target) > .01 || std::abs(velocity) > .01; }
   void setCurrentPosition(int32_t p) { position = target = p; velocity = 0; }
   int moveTo(int32_t p) { target = p; return 0; }
@@ -83,6 +125,7 @@ struct Motor {
     return getCurrentPosition()-before;
   }
 } motor;
+#endif
 Motor* stepper = &motor;
 
 struct SS2K {
@@ -104,8 +147,8 @@ struct SS2K {
   void _resistanceMove() { std::abort(); } // This harness deliberately accepts ERG only.
   void updateStealthChop(bool) {}
   void updateStepperPower(int) {}
-  void updateStepperSpeed(int speed) { motor.speed = speed; }
-  void setupTMCStepperDriver(bool) { motor.speed = userConfig->getStepperSpeed(); }
+  void updateStepperSpeed(int speed) { motor.setSpeedInHz(speed); }
+  void setupTMCStepperDriver(bool) { updateStepperSpeed(userConfig->getStepperSpeed()); }
   void moveStepper();
   bool _findEndStop(bool forward);
 } controllerMotor;
@@ -156,17 +199,23 @@ void delay(int ms) {
 
 int main() {
   std::string line;
-  bool initialized = false, rideStarted = false, tableImported = false, tablePower = false;
+  bool initialized = false, rideStarted = false, tableImported = false, tablePower = false, meterCrank = false;
+  const char* sensorProfile = "cps_csc";
   while (std::getline(std::cin, line)) {
     std::istringstream input(line);
     char op; input >> op;
     if (op == 'I') {
       int pos, lo, hi, speed, minWatts, maxWatts, shiftStep, homed; double sensitivity;
       if (initialized || !(input >> pos >> lo >> hi >> speed >> sensitivity >> minWatts >> maxWatts >> shiftStep >> homed)) return 2;
-      // Older bridge clients omit the optional saved-table mode.
+      // 0 starts empty, 1 is table power, 2 seeds a CPS + CSC ride,
+      // 3 seeds a pedal ride with the crank data in the CPS packet.
+      int tableMode = 0;
       input >> std::ws;
-      if (!input.eof() && !(input >> tablePower)) return 2;
-      if (tablePower && (!homed || lo != 0 || pos < lo || pos > hi)) return 2;
+      if (!input.eof() && (!(input >> tableMode) || tableMode < 0 || tableMode > 3)) return 2;
+      tablePower = tableMode == 1;
+      meterCrank = tableMode == 3;
+      sensorProfile = tablePower ? "csc" : meterCrank ? "cps" : "cps_csc";
+      if (tableMode && (!homed || lo != 0 || pos < lo || pos > hi)) return 2;
       initialized = true;
       userConfig->setPTab4Pwr(tablePower);
       userConfig->setERGSensitivity(sensitivity); userConfig->setStepperSpeed(speed);
@@ -184,20 +233,23 @@ int main() {
       }
       // During a saved-table ride's lead-in the rider is already pedaling.
       // Hold the start position until the first real FTMS target selects ERG.
-      rtConfig->setFTMSMode(tablePower ? FitnessMachineControlPointProcedure::SetIndoorBikeSimulationParameters
-                                        : FitnessMachineControlPointProcedure::SetTargetPower);
-      motor.setCurrentPosition(pos); motor.speed = speed;
+      rtConfig->setFTMSMode(tablePower || meterCrank ? FitnessMachineControlPointProcedure::SetIndoorBikeSimulationParameters
+                                                     : FitnessMachineControlPointProcedure::SetTargetPower);
+      motor.setCurrentPosition(pos); motor.setSpeedInHz(speed);
       ss2k->currentPosition = ss2k->targetPosition = pos;
       rtConfig->setTargetIncline(pos);
       table.clearRuntime();
 #ifdef SS2K_PACKET_INGRESS
       userConfig->setPowerCorrectionFactor(1);
-      virtualBleConnect(tablePower ? "csc" : "cps_csc");
+      virtualBleConnect(sensorProfile);
 #else
-      if (tablePower) return 2;
+      if (tableMode) return 2;
 #endif
       std::cout << "I 1";
-      if (tablePower) std::cout << ' ' << MINIMUM_RELIABLE_POSITIONS + 1;  // BLE_powerTableData write policy.
+      if (tableMode) std::cout << ' ' << MINIMUM_RELIABLE_POSITIONS + 1;  // BLE_powerTableData write policy.
+#ifdef SS2K_TIMED_STEPPER
+      std::cout << " SS2KStepper";
+#endif
       std::cout << '\n' << std::flush;
     } else if (!initialized) return 2;
 #ifdef SS2K_PACKET_INGRESS
@@ -205,7 +257,7 @@ int main() {
       disconnectVirtualBle();
       std::cout << "X 1\n" << std::flush;
     } else if (op == 'C') {
-      virtualBleConnect(tablePower ? "csc" : "cps_csc");
+      virtualBleConnect(sensorProfile);
       std::cout << "C 1\n" << std::flush;
     }
     else if (op == 'S') {
@@ -237,13 +289,15 @@ int main() {
     }
 #endif
     else if (op == 'T') {
-      if (tablePower && !tableImported) return 2;
+      if ((tablePower || meterCrank) && !tableImported) return 2;
       rideStarted = true;
       uint32_t now; int watts, cadence, fresh, target; double load;
       if (!(input >> now >> watts >> cadence >> fresh >> target >> load) || now < clockMs || now-clockMs > 1000) return 2;
       int resistance = -1;  // Optional Grupetto-style resistance feedback.
       if (!(input >> resistance)) resistance = -1;
+#ifndef SS2K_TIMED_STEPPER
       const int pulses = motor.advance(now-clockMs); clockMs = now;
+#endif
 #ifdef SS2K_PACKET_INGRESS
       // No watts/cadence or target scalar crosses this firmware boundary.
       if (fresh || watts || cadence || target != -1) return 2;
@@ -263,12 +317,17 @@ int main() {
       driver->load = load;
       ss2k->moveStepper();
       controller.runERG();
+#ifdef SS2K_TIMED_STEPPER
+      // Sensor packets and the ERG decision belong to the current boundary.
+      // Emit the upcoming interval's pulses for the plant on that same interval.
+      const int pulses = motor.advance(now-clockMs); clockMs = now;
+#endif
       int cells = 0;
       for (const auto& row:table.ptData.tableRow) for (const auto& cell:row.tableEntry) cells += cell.readings >= 2;
-      std::cout << "T " << pulses << ' ' << motor.getCurrentPosition() << ' ' << motor.target << ' '
+      std::cout << "T " << pulses << ' ' << motor.getCurrentPosition() << ' ' << motor.targetPosition() << ' '
                 << cells << ' ' << controller.isTableSeeking() << ' ' << rtConfig->watts.getTarget() << ' '
                 << rtConfig->getMinStep() << ' ' << rtConfig->getMaxStep();
-      if (tablePower) {
+      if (tablePower || meterCrank) {
         std::cout << ' ' << rtConfig->watts.getValue() << ' ' << rtConfig->cad.getValue();
 #if __has_include("FlywheelTemperature.h")
         std::cout << ' ' << table.flywheel.discCelsius(userConfig->getRoomTemperatureF()) * 1.8f + 32;
@@ -310,6 +369,11 @@ int main() {
         tableImported = true;
       }
       std::cout << "U " << valid << '\n' << std::flush;
+#ifdef SS2K_TIMED_STEPPER
+    } else if (op == 'M') {
+      // Count both directions, including reversals between pedal reports.
+      std::cout << "M " << motor.axis.queue_.pulses << ' ' << Motor::pulsesPerStep << '\n' << std::flush;
+#endif
     } else if (op == 'P') {
       // Read-only final RAM snapshot: never send the plant curve into learning.
       std::cout << "P " << TABLE_VERSION << ' ' << table.ptHelpers.getTotalReadings(table.ptData) << ' ' << rtConfig->getHomed() << ' '

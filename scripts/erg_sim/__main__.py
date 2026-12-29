@@ -1,4 +1,4 @@
-"""python -m scripts.erg_sim {fit,run,validate,table-ride,import-ptab,matrix} --help"""
+"""python -m scripts.erg_sim {fit,run,validate,table-ride,meter-ride,import-ptab,matrix} --help"""
 
 import argparse
 from dataclasses import asdict, replace
@@ -77,7 +77,9 @@ def main():
     sim.add_argument("--firmware-position", type=int, default=None,
                      help="unhomed boot coordinate; default is the Unlimited start gear, 8 x shift step")
     sim.add_argument("--exe", type=Path, default=None, help="reuse an already built native bridge")
-    sim.add_argument("--power-table", type=Path, help="enable pTab4Pwr with a matching learned CSV export and CSC-only packets")
+    tables = sim.add_mutually_exclusive_group()
+    tables.add_argument("--power-table", type=Path, help="enable pTab4Pwr with a matching learned CSV export and CSC-only packets")
+    tables.add_argument("--meter-table", type=Path, help="load a saved table for ERG lookups and use power-meter and cadence packets")
     sim.add_argument("--floor-watts", type=float, default=None,
                      help="bike power at minimum resistance and 80 RPM (scales with cadence^1.5); default: profile value or 0")
     imp = sub.add_parser("import-ptab", help="convert a learned power-table CSV export into a bike profile")
@@ -108,23 +110,47 @@ def main():
     validate.add_argument("--output", type=Path, default=ROOT/"test/output/erg_validation")
     validate.add_argument("--no-plot", action="store_true")
     ride = sub.add_parser("table-ride", help="compare table power to Assioma and replay the recorded ERG section")
-    ride.add_argument("--log", type=Path, help="device log paired with --csv to import and refit")
+    ride.add_argument("--log", type=Path, help="device log paired with --csv to import")
     ride.add_argument("--csv", type=Path, help="Watt-Studio recording paired with --log")
     ride.add_argument("--table", type=Path, default=HERE/"profiles/tables/peloton_20261223.ptab")
     ride.add_argument("--profile", type=Path, default=HERE/"profiles/peloton_20261223.json")
-    ride.add_argument("--reference", type=Path, default=ROOT/"test/data/table_power_20261223.csv")
-    ride.add_argument("--refit", action="store_true", help="refit from the sanitized reference")
+    ride.add_argument("--reference", type=Path, help="override the default December recording")
+    fit_mode = ride.add_mutually_exclusive_group()
+    fit_mode.add_argument("--refit", action="store_true", help="refit from the sanitized reference")
+    fit_mode.add_argument("--holdout", action="store_true",
+                          help="evaluate all of an independent recording without refitting (default ride: December 27)")
     ride.add_argument("--sensitivity", type=float, default=3)
     ride.add_argument("--cadence-period", type=float, default=.25, help="simulated CSC notification period in seconds")
+    ride.add_argument("--cadence-phase", type=float, default=0, help="time of first simulated CSC packet in seconds")
     ride.add_argument("--output", type=Path, default=ROOT/"test/output/table_ride")
     ride.add_argument("--no-plot", action="store_true")
+    meter = sub.add_parser("meter-ride", help="replay the pedal-controlled December 28 ride with combined CPS crank and power")
+    meter.add_argument("--log", type=Path, help="device log paired with --csv to import another meter ride")
+    meter.add_argument("--csv", type=Path, help="Watt-Studio recording paired with --log")
+    meter.add_argument("--table", type=Path, default=HERE/"profiles/tables/peloton_20261223.ptab", help="pre-ride power table")
+    meter.add_argument("--after-table", type=Path, help="post-ride export for scoring the final learned grid only")
+    meter.add_argument("--profile", type=Path, default=HERE/"profiles/peloton_20261223.json")
+    meter.add_argument("--firmware-root", type=Path, help="compile a comparison checkout with the same host adapter and motor")
+    meter.add_argument("--sensitivity", type=float, default=3)
+    meter.add_argument("--phases", type=float, nargs="+", default=[0], help="first CPS packet offsets in seconds, each in [0, 1)")
+    meter.add_argument("--noise-seed", type=int, help="enable the profile's correlated pedal noise with a repeatable seed")
+    meter.add_argument("--cadence-test", type=float, nargs=2, metavar=("START", "END"), help="separately score a cadence test (seconds)")
+    meter.add_argument("--output", type=Path, default=ROOT/"test/output/meter_ride")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    if args.command == "table-ride":
-        from .table_ride import validate_ride
+    if args.command in ("table-ride", "meter-ride"):
         if bool(args.log) != bool(args.csv):
             parser.error("Supply both --log and --csv, or neither")
-        print(json.dumps(validate_ride(args), indent=2))
+        if args.command == "meter-ride":
+            from .meter_ride import validate_meter_ride
+            if any(not 0 <= phase < 1 for phase in args.phases):
+                parser.error("Each CPS phase must be in [0, 1) seconds")
+            if args.cadence_test and not 0 <= args.cadence_test[0] < args.cadence_test[1] < np.inf:
+                parser.error("Cadence test needs finite, increasing start and end times")
+            print(json.dumps(validate_meter_ride(args), indent=2))
+        else:
+            from .table_ride import validate_ride
+            print(json.dumps(validate_ride(args), indent=2))
     elif args.command == "fit":
         data, alignment, events = import_reference(args.log, args.fit, args.output/"ride.csv")
         profile, prediction, baseline = fit_bike(data, args.train_fraction)
@@ -158,21 +184,28 @@ def main():
         if args.variation is not None: rider.variation_rpm = args.variation
         rider.__post_init__()
         workout = Workout.load(args.workout, args.ftp)
-        packets = args.power_table is not None
-        exe = args.exe or build(args.output/"native", packet_ingress=packets)
+        packets = args.power_table is not None or args.meter_table is not None
+        exe = args.exe or build(args.output/"native", packet_ingress=packets, timed_stepper=packets)
         start = resolve_start(args.start_position, profile, cfg)
         trace, metadata = run(workout, cfg, exe, args.output, seed=args.seed, speed=args.speed, tick_ms=args.tick_ms,
                               sensitivity=args.sensitivity, rider_config=rider, rider_mode=args.rider_mode,
                               initial_position=start, firmware_position=args.firmware_position, packet_ingress=packets,
-                              power_table=args.power_table, **setup(args))
+                              power_table=args.power_table, meter_table=args.meter_table, **setup(args))
         metadata.update(workout=args.workout.name, ftp_w=args.ftp, profile=str(args.profile), bike=asdict(cfg))
-        scores = grade(trace, workout.duration, workout)
-        if packets:
+        reports = trace
+        if args.meter_table is not None:
+            # Packet mode retains every integration tick for diagnostics.
+            # The CLI uses the default 1 Hz meter with no transport delay.
+            reports = trace[::1000//args.tick_ms].copy()
+            reports[:, 2] = reports[:, 14]
+            metadata["power_evaluation_signal"] = "1 Hz delivered CPS watts (latest_delivered_sensor_power_w)"
+        scores = grade(reports, workout.duration, workout)
+        if args.power_table is not None:
             scores["firmware_estimate"] = grade(trace[:, [0, 1, 13]], workout.duration, workout)
         scores["travel"] = travel_summary(trace, workout.duration, cfg.min_position, cfg.max_position)
-        save_run(args.output, trace, scores, metadata)
+        save_run(args.output, reports, scores, metadata)
         if not args.no_plot:
-            plot_run(args.output, trace, f"{args.workout.stem} — {profile.get('name', args.profile.stem)}, {metadata['homing']}, FTP {args.ftp:g} W, seed {args.seed}",
+            plot_run(args.output, reports, f"{args.workout.stem} — {profile.get('name', args.profile.stem)}, {metadata['homing']}, FTP {args.ftp:g} W, seed {args.seed}",
                      workout=workout, ftp=args.ftp, score=scores, travel=(cfg.min_position, cfg.max_position))
         print((args.output/"report.md").read_text(encoding="utf-8"))
         print(f"Simulated {workout.duration:.0f}s in {metadata['wall_seconds']:.2f}s. Results: {args.output}")

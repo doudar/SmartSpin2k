@@ -1,4 +1,4 @@
-"""Causal 1 Hz cadence and live brake observer. No pedal feedback to firmware."""
+"""Causal 1 Hz cadence, live brake response and ERG lookup projection."""
 
 from pathlib import Path
 import subprocess
@@ -12,7 +12,7 @@ except ModuleNotFoundError as exc:
 
 from scripts.erg_sim import pedals
 from scripts.erg_sim.bridge import ROOT
-from scripts.erg_sim.reference import load_table_reference
+from scripts.erg_sim.reference import METER_RECORDING, load_table_reference, table_recording
 
 
 class TestPredictedPedals(unittest.TestCase):
@@ -40,6 +40,9 @@ int main() {
   // 80 to 90 RPM in 1 s at J = 6 gives 55.93 W before the 3/8 filter.
   assert(up.update(1000, 1000, 90, 200) == 221);
   assert(down.update(1000, 1000, 80, 200) == 179);
+  assert(up.brakeTarget(355, 30) == 325);
+  assert(up.brakeTarget(80, 30) == 70);
+  assert(down.brakeTarget(355, 30) == 355);  // never add brake during a slowdown
   for (unsigned now = 1001; now < 2000; ++now) {
     assert(up.update(now, 1000, 90, 200) == 221);
     assert(up.update(now, 1000, 90, 280) == 251); // live resistance still changes the estimate
@@ -47,6 +50,7 @@ int main() {
   assert(up.update(2000, 2000, 90, 200) == 213);
   for (unsigned t = 3000; t <= 30000; t += 1000) up.update(t, t, 90, 200);
   assert(up.update(31000, 31000, 90, 200) == 200);
+  assert(up.brakeTarget(355, 30) == 355);
   for (unsigned i = 32; i < 1032; ++i) {
     int w = up.update(i*1000, i*1000, i%2 ? 91 : 89, 200);
     assert(w >= 197 && w <= 203);
@@ -55,6 +59,25 @@ int main() {
   assert(jitter.update(0, 0, 80, 200) == 200);
   assert(jitter.update(1200, 1200, 90, 200) == 217); // use the real period
   assert(jitter.update(2200, 2200, 190, 200) <= 249); // capped even on a bad jump
+
+  Estimate meter;
+  meter.observeCadence(0, 0, 80);
+  meter.observeCadence(1000, 1000, 82);
+  // +2 RPM/s projects to 86 RPM at 2s, with 4 W of inertia at this cadence.
+  assert(meter.brakeTarget(200, 30) == 187);
+  meter.observeCadence(1400, 1000, 82);
+  assert(meter.brakeTarget(200, 30) == 187);
+  meter.observeCadence(2501, 1000, 82);
+  assert(!meter.active() && meter.brakeTarget(200, 30) == 200);
+  meter.observeCadence(3000, 3000, 100);
+  meter.observeCadence(4000, 4000, 101);
+  assert(meter.brakeTarget(200, 30) == 200); // lone rounding tick
+
+  Estimate live;
+  assert(live.update(0, 0, 80, 200, 350) == 200);
+  assert(live.update(350, 0, 80, 280, 350) == 230);
+  assert(live.update(700, 0, 80, 280, 350) == 244);
+  assert(live.brakeTarget(200, 30) == 200);
 
   Estimate stopped;
   assert(stopped.update(0, 0, 90, 200) == 200);
@@ -73,6 +96,7 @@ int main() {
   Estimate wrapping;
   assert(wrapping.update(UINT32_MAX-999, UINT32_MAX-999, 80, 200) == 200);
   assert(wrapping.update(0, 0, 90, 200) == 221);
+  assert(wrapping.brakeTarget(355, 30) == 325);
   assert(wrapping.update(1501, 0, 90, 200) == Estimate::Unavailable);
   assert(wrapping.update(2000, 2000, 40, 4000) == 4000);
   assert(wrapping.update(3000, 3000, 200, 4000) == 4000);
@@ -104,6 +128,52 @@ int main() {
         pred, _ = pedals.predict(self.exe, pedals.TABLE, data)
         np.testing.assert_array_equal(pred[:, :3], self.pred[:100, :3])
         self.assertGreater(np.abs(pred[:, 3]-self.pred[:100, 3]).max(), 30)
+
+    def test_unchanged_estimator_on_independent_device_samples(self):
+        path = table_recording(True)
+        data, _ = load_table_reference(path, holdout=True)
+        device = pedals.load_device(path.with_suffix(".device.csv"))
+        pred, age = pedals.predict(self.exe, pedals.TABLE, device)
+        report, trace = pedals.compare(data, device, pred, age, holdout=True)
+        self.assertIsNone(report["training_end_s"])
+        self.assertEqual(report["snapshots"], 2533)
+        self.assertEqual(report["missing_device_with_pedals"], 5)
+        self.assertTrue(np.isnan(trace[156:165, 4:]).all())
+        scores = report["scores"]
+        whole = scores["whole_ride"]
+        self.assertEqual(whole["predicted"]["samples"], 2243)
+        self.assertLess(whole["predicted"]["mae_w"], whole["reported"]["mae_w"])
+        self.assertLess(whole["predicted"]["p95_absolute_error_w"], whole["reported"]["p95_absolute_error_w"])
+        for target in (315, 325):
+            rising = scores[f"all_{target}w_first_5s"]
+            self.assertGreater(rising["predicted"]["samples"], 40)
+            self.assertLess(rising["predicted"]["mae_w"], .85*rising["reported"]["mae_w"])
+            self.assertLess(rising["predicted"]["mae_w"], rising["brake_lag_only"]["mae_w"])
+        self.assertEqual(scores["all_330w_after_5s"]["predicted"]["samples"], 258)
+
+    def test_learned_table_transfers_to_earlier_rides(self):
+        # Fixed position/cadence replays. The new table is an outcome of the
+        # meter ride, so only the two earlier rides check transfer.
+        learned = pedals.TABLE.with_name("peloton_20261228.ptab")
+        for path, expected in ((table_recording(), 3600), (table_recording(True), 2243), (METER_RECORDING, 2399)):
+            data, _ = load_table_reference(path, holdout=path == table_recording(True), meter=path == METER_RECORDING)
+            device = pedals.load_device(path.with_suffix(".device.csv"))
+            before, after = [pedals.compare(data, device, *pedals.predict(self.exe, table, device), holdout=True)
+                             for table in (pedals.TABLE, learned)]
+            np.testing.assert_array_equal(before[1][:, 2], after[1][:, 2])  # Exactly the same graded samples.
+            old, new = [item[0]["scores"] for item in (before, after)]
+            self.assertEqual(new["whole_ride"]["predicted"]["samples"], expected)
+            self.assertLess(new["whole_ride"]["predicted"]["mae_w"], old["whole_ride"]["predicted"]["mae_w"])
+            if path == table_recording(True):
+                self.assertLess(new["all_330w_after_5s"]["predicted"]["mae_w"], 8)
+            if path == METER_RECORDING:
+                # Measured power is a comparator only. It must not drive the estimator.
+                device[:, 4] = 999
+                changed = pedals.predict(self.exe, learned, device)[0]
+                rows = after[1]
+                valid = rows[:, 2] == 1
+                index = np.searchsorted(device[:, 0], rows[valid, 0]*1000, side="right")-1
+                np.testing.assert_array_equal(changed[index, 2], rows[valid, 7])
 
     def test_device_only_replay_against_assioma(self):
         report, _ = pedals.compare(self.data, self.device, self.pred, self.age)

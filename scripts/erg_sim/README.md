@@ -110,11 +110,102 @@ synthetic CSC crank events from the recorded cadence. Only the controller
 moves the simulated motor. Simulated pedal power is scored independently and
 never sent to firmware. The default CSC rate is an assumption. Use
 `--cadence-period 0.5` or `--cadence-period 1` to try 2 Hz or 1 Hz.
+The `controller_replay` section reports the error between firmware and
+modeled pedals. `modeled_pedal_peaks_first_5s_by_target` groups upward
+steps with a full five-second window. Each entry includes the mean and
+worst independent pedal peaks and what firmware saw at the worst peak.
+For steps lasting at least ten seconds, `following_5s` records the mean,
+minimum and mean absolute error during seconds five through ten. This
+helps catch a lower peak that leaves a rider below target for too long.
+`full_efforts` gives each complete effort equal weight, including the initial
+approach to target. `lowest_mean_w` is the lowest of those effort averages.
 
-Run a different workout on this bike using the normal `run` options.
+Saved-table replays and workouts with either table option use the production
+`SS2KStepper` planner and logical step conversion. The host replaces the RTOS
+and pulse peripheral. It services the queue every 4 ms. A shorter target
+issued at speed still takes time to brake and can require a reversal. Each
+20 ms replay tick samples both positions, processes the firmware inputs and
+then applies that interval's pulses to the bike. `motor_travel_steps` counts
+travel in both directions in logical units, including movement between reports.
+The `motor_model` field identifies the planner in use. Empty-table comparisons
+retain the earlier `component` model and report no pulse total. Neither model
+measures physical slip, radio timing or task scheduling on a device.
+
+### Test the December 27 ride without refitting
+
+```sh
+python -m scripts.erg_sim table-ride --holdout --cadence-period 1 --output test/output/table_ride_20261227
+python -m scripts.erg_sim table-ride --holdout --cadence-period 1 --cadence-phase 0.30 --output test/output/table_ride_300ms
+python -m scripts.erg_sim.pedals --holdout --output test/output/pedals_20261227
+```
+
+Both tools accept `--holdout` to score the [independent recording](../../docs/validation/table-power-2026-12-27.md)
+in full. They use the same sparse table. The bike model stays fixed at the
+December 23 fit. The replay starts at the new ride's first motor position.
+`--cadence-phase` shifts the first simulated CSC packet in seconds. The
+simulator rounds acquisition forward to the next tick, so 0.25 s runs at
+0.26 s. At 1 Hz, offsets of 0.00 through 0.98 in steps of 0.02 cover every
+distinct tick. They leave the recording, target times and rider cadence unchanged.
+
+To test another recording, supply `--holdout --log ride.txt --csv recording.csv`
+to `table-ride`. This writes a numeric reference and targets without fitting.
+For the separate estimator test, supply `--holdout --reference path/to/reference.csv`
+and either `--log ride.txt` or the adjacent `reference.device.csv`.
+The default fit still requires continuous SmartTest channels. Holdout mode
+aligns complete SmartTest pairs, preserves missing watts, and allows up to
+three missing crank samples between observations. It leaves motor and heat
+blank across log intervals longer than three seconds. Both bike models
+exclude these gaps and the following five seconds from scoring at recorded positions.
+It needs observed start and end positions and accepts at most ten consecutive
+missing motor seconds.
+
+### Replay the December 28 ride with power meter pedals
+
+```sh
+python -m scripts.erg_sim meter-ride
+python -m scripts.erg_sim meter-ride --phases 0 .1 .2 .3 .4 .5 .6 .7 .8 .9 --output test/output/meter_phases
+python -m scripts.erg_sim meter-ride --noise-seed 27 --output test/output/meter_noise
+```
+
+The [measured pedal ride](../../docs/validation/meter-power-2026-12-28.md)
+uses one Cycling Power Measurement per second. Each packet carries watts,
+cumulative crank revolutions and last crank event time. A delayed packet
+retains all three fields. The separate CSC channel stays off. Cadence in
+`trace.csv` is the rider input, while `firmware_cadence_rpm` comes from the
+production crank decoder. Compare delivered `power_w` with `firmware_power_w`.
+Only delivery ticks produce rows. The `cadence` packet count refers to CSC.
+
+The bike profile and starting table come from December 23. The controller
+learns from the simulated meter, starting with the pedaling lead-in.
+The December 28 export scores the final table only. The default replay
+disables meter noise. Supply `--noise-seed` to use the profile's correlated
+noise. Each `--phases` value shifts the first CPS packet by that many seconds,
+rounded forward to a 20 ms tick. The default is zero. Only this phase compares
+individual samples directly to the recorder's whole seconds.
+Use `--firmware-root path/to/checkout` to compile a different controller
+against the same virtual motor, packet adapter and bike. The report groups
+the first five seconds, next five seconds and full effort for rises of at
+least 100 W outside the cadence test. Keep each revision's output separate.
+
+Find `validation.json` and the `replay_0`, `replay_1`, … directories under
+`test/output/meter_ride/` or the chosen output directory. To import a matching
+Watt-Studio recording, pass `--log ride.txt --csv ride.csv --table before.ptab`.
+Optionally supply `--after-table after.ptab` and `--cadence-test START END` in
+elapsed seconds. The importer accepts a single Assioma or numbered Power
+ANT+ pair and SmartTest DirCon channels. It preserves missing watts and
+fills at most two bracketed seconds of crank cadence. The import writes
+`reference.csv`, `reference.targets.csv` and `reference.device.csv`.
+
+For a fixed-table estimate at the recorded motor positions, use
+`python -m scripts.erg_sim.pedals --meter`. In this recording the `reported`
+series is measured power. Use `--table scripts/erg_sim/profiles/tables/peloton_20261228.ptab`
+with any of the three estimator recordings to assess the learned grid.
+
+### Run other workouts with the saved table
 
 ```sh
 python -m scripts.erg_sim run --profile scripts/erg_sim/profiles/peloton_20261223.json --power-table scripts/erg_sim/profiles/tables/peloton_20261223.ptab --sensitivity 3 --output test/output/table_random_attacks
+python -m scripts.erg_sim run --profile scripts/erg_sim/profiles/peloton_20261223.json --meter-table scripts/erg_sim/profiles/tables/peloton_20261223.ptab --sensitivity 3 --output test/output/meter_random_attacks
 ```
 
 `--power-table` requires a homed profile with matching travel and grid.
@@ -127,21 +218,31 @@ pedal reading and `firmware_power_w` is the table estimate. Both are graded.
 Use `import-ptab` below only to derive a bike curve from a table. Doing that
 with the same table used for feedback would make the validation circular.
 
+`--meter-table` loads the same grid with pTab4Pwr disabled. The simulated
+power meter supplies watts over CPS and cadence arrives over CSC. ERG can
+learn from those readings and uses the forecast only for table lookups.
+The CLI grades the delivered 1 Hz watts. The full trace keeps the continuous
+bike output in `power_w` and the most recent packet in
+`latest_delivered_sensor_power_w`. Both options require homed travel.
+
 ### Test the 1 Hz pedal estimator
 
-Run `python -m scripts.erg_sim.pedals` to score the experimental C++ estimator
+Run `python -m scripts.erg_sim.pedals` to score the firmware's C++ estimator
 on the device's own cadence and live brake position. This replays the original
 device snapshots without a simulated rider or motor. Use `--log ride.txt` to
 regenerate `snapshots.csv` from the matching December device log. Output goes
 to `test/output/predicted_pedals/` and includes `trace.csv` and `validation.json`.
 See the [results and assumptions](../../docs/validation/table-power-2026-12-23.md#can-the-esp32-estimate-pedal-power-at-1-hz).
 
-Keep this estimator separate from the resistance controller. The predictor
-consumes the existing unsmoothed table lookup, the cadence value and its
-original sample timestamp. A new brake position can update the estimate
-between cadence reports. Reset on source, table or homing changes. Stale
-or unsupported input returns `Unavailable`. The production firmware does
-not instantiate the predictor or publish its output.
+With pTab4Pwr, the estimate drives both reported power and ERG feedback.
+The predictor consumes the unsmoothed table lookup and timestamped cadence.
+Live brake position updates the estimate between cadence reports without
+counting an acceleration twice. The standalone replay has one brake sample
+per snapshot. In firmware the brake filter uses elapsed motor sample time.
+Source, table and homing changes clear prediction history. A connected FTMS
+bike, active Peloton serial power or manual simulation bypasses prediction.
+Wired resistance can still protect the motor when standalone pedals provide
+power. The existing heat model and table learning never use predicted watts.
 
 ## Other bikes, unhomed sessions, and travel limits
 

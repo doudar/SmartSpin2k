@@ -1103,6 +1103,7 @@ void SpinBLEAdvertisedDevice::set(const NimBLEAdvertisedDevice* device, int id, 
   this->serviceUUID       = BLEUUID(inServiceUUID);
   this->charUUID          = BLEUUID(inCharUUID);
   standalonePowerMeter    = false;
+  isFTMS                  = id != BLE_HS_CONN_HANDLE_NONE && inServiceUUID == FITNESSMACHINESERVICE_UUID;
 
   // Create the queue if it doesn't exist
   if (this->dataBufferQueue == nullptr) {
@@ -1125,10 +1126,11 @@ void SpinBLEAdvertisedDevice::set(const NimBLEAdvertisedDevice* device, int id, 
 
       // A bike can expose both CPS and FTMS, in either discovery order.
       bool hasCyclingPower = false;
-      bool hasBikeService = uniqueName.rfind("IC Bike", 0) == 0;
+      bool hasBikeService = isFTMS || uniqueName.rfind("IC Bike", 0) == 0;
       const std::vector<NimBLERemoteService*>& services = pClient->getServices(true);
       for (auto& pService : services) {
         BLEUUID serviceUUID = pService->getUUID();
+        if (serviceUUID == FITNESSMACHINESERVICE_UUID) isFTMS = true;
         if (serviceUUID == HEARTSERVICE_UUID) {
           this->isHRM = true;
           if (cfgHrmIsNone || cfgHrmIsAny || hrmNameMatch || hrmAddrMatch) {
@@ -1191,6 +1193,7 @@ void SpinBLEAdvertisedDevice::clearState(bool resetAdvertisedDevice) {
   isPM               = false;
   isCSC              = false;
   standalonePowerMeter = false;
+  isFTMS             = false;
   isRemote           = false;
   isGrupetto         = false;
   doConnect          = false;
