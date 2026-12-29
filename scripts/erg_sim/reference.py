@@ -12,10 +12,14 @@ def table_recording(holdout=False):
     return Path(__file__).resolve().parents[2]/"test/data"/f"table_power_{day}.csv"
 
 
+METER_RECORDING = Path(__file__).resolve().parents[2]/"test/data/meter_power_20261228.csv"
+
+
 def read_log(path, *, temperature=False):
     status, events = [], []
     for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
-        stamp = re.search(r"\[(\d+)\]\[[A-Z]\]", line)
+        # The logger left-pads uptime with spaces in the first 100 seconds.
+        stamp = re.search(r"\[\s*(\d+)\]\[[A-Z]\]", line)
         if not stamp:
             continue
         t = int(stamp[1]) / 1000
@@ -110,15 +114,25 @@ def align(log, fit, *, interpolate=False):
 
 FIELDS = ["time_s", "power_w", "cadence_rpm", "position_steps", "command_steps", "target_w", "fit_power_w", "fit_cadence_rpm", "fit_target_w"]
 TABLE_FIELDS = ["time_s", "pedal_w", "pedal_rpm", "position_steps", "command_steps", "table_w", "table_rpm", "flywheel_f"]
+METER_FIELDS = TABLE_FIELDS[:5] + ["smarttest_w", "smarttest_rpm", "flywheel_f"]
 
 
-def read_watt_studio(path, *, holdout=False):
+def read_watt_studio(path, *, holdout=False, meter=False):
     """One row per second. Never substitute a different power source or zero for missing pedals."""
-    channels = ("Seconds", "Assioma [ANT+] · Power (W)", "Assioma [ANT+] · Cadence (rpm)",
-                "SmartTest [DirCon] · Power (W)", "SmartTest [DirCon] · FTMS Cadence (rpm)")
     with Path(path).open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.reader(stream)
         header = [" ".join(name.split()) for name in next(reader, [])]
+        source = "Assioma [ANT+]"
+        if meter:
+            # Watt-Studio can name the same pedals by ANT+ device number.
+            # Require a single pair. Never mix meters or use left/right power.
+            sources = {m[1] for name in header if (m := re.fullmatch(
+                r"((?:Power #\d+|Assioma) \[ANT\+\]) · (?:Power \(W\)|Cadence \(rpm\))", name))}
+            if len(sources) != 1:
+                raise ValueError("Expected a unique ANT+ pedal source")
+            source = sources.pop()
+        channels = ("Seconds", f"{source} · Power (W)", f"{source} · Cadence (rpm)",
+                    "SmartTest [DirCon] · Power (W)", "SmartTest [DirCon] · FTMS Cadence (rpm)")
         if any(header.count(name) != 1 for name in channels):
             raise ValueError("Expected unique Assioma and SmartTest power/cadence channels")
         indices = [header.index(name) for name in channels]
@@ -129,7 +143,7 @@ def read_watt_studio(path, *, holdout=False):
             samples.append([float(row[i]) if row[i].strip() else np.nan for i in indices])
     data = np.asarray(samples)
     if (len(data) < 2 or data[0, 0] != 0 or not np.all(np.diff(data[:, 0]) == 1) or
-            (not holdout and not np.all(np.isfinite(data[:, 3:]))) or np.isinf(data).any()):
+            (not (holdout or meter) and not np.all(np.isfinite(data[:, 3:]))) or np.isinf(data).any()):
         raise ValueError("Need continuous one-second timestamps and SmartTest channels")
     return data
 
@@ -143,9 +157,9 @@ def align_table_log(status, shared):
     return align(status, shared[complete], interpolate=True)
 
 
-def import_table_reference(log_path, csv_path, output, *, holdout=False):
+def import_table_reference(log_path, csv_path, output, *, holdout=False, meter=False):
     status, events = read_log(log_path, temperature=True)
-    ride = read_watt_studio(csv_path, holdout=holdout)
+    ride = read_watt_studio(csv_path, holdout=holdout, meter=meter)
     offset, info = align_table_log(status, ride[:, [0, 3, 4]])
     info["csv_start_device_seconds"] = info.pop("fit_start_device_seconds")
     time = np.round(ride[:, 0]+offset, 3)  # The log clock is in integer milliseconds.
@@ -164,7 +178,8 @@ def import_table_reference(log_path, csv_path, output, *, holdout=False):
     data = np.column_stack((ride[:, :3], position, command, ride[:, 3:], heat))
     # Preserve missing pedal rows and relative time. Discard HR, addresses,
     # absolute timestamps, free text and unrelated sensors.
-    np.savetxt(output, data, fmt="%.9g", delimiter=",", header=",".join(TABLE_FIELDS), comments="")
+    fields = METER_FIELDS if meter else TABLE_FIELDS
+    np.savetxt(output, data, fmt="%.9g", delimiter=",", header=",".join(fields), comments="")
     # Several FTMS targets can fall between adjacent one-second measurements.
     events[:, 0] -= offset
     np.savetxt(Path(output).with_suffix(".targets.csv"), events, fmt=["%.3f", "%d"], delimiter=",",
@@ -173,17 +188,19 @@ def import_table_reference(log_path, csv_path, output, *, holdout=False):
     return info
 
 
-def load_table_reference(path, *, holdout=False):
+def load_table_reference(path, *, holdout=False, meter=False):
     """Return one-second measurements with target and age, plus the full command timeline."""
+    fields = METER_FIELDS if meter else TABLE_FIELDS
     with Path(path).open(encoding="utf-8-sig") as stream:
-        if stream.readline().rstrip() != ",".join(TABLE_FIELDS):
+        if stream.readline().rstrip() != ",".join(fields):
             raise ValueError("Unexpected table ride columns")
         data = np.genfromtxt(stream, delimiter=",", loose=False)
-    if (data.ndim != 2 or data.shape[1] != len(TABLE_FIELDS) or data[0, 0] != 0 or
-            not np.all(np.diff(data[:, 0]) == 1) or (not holdout and not np.all(np.isfinite(data[:, 3:7]))) or
+    required = slice(3, 5) if meter else slice(3, 7)
+    if (data.ndim != 2 or len(data) < 2 or data.shape[1] != len(fields) or data[0, 0] != 0 or
+            not np.all(np.diff(data[:, 0]) == 1) or (not holdout and not np.all(np.isfinite(data[:, required]))) or
             np.isinf(data).any() or not np.isfinite(data[:, 1]).any() or (data[:, [2, 6]] < 0).any()):
         raise ValueError("Invalid table ride reference")
-    if holdout:
+    if holdout or meter:
         motor = data[np.isfinite(data[:, 3]), 0]
         if (not len(motor) or motor[0] != 0 or motor[-1] != data[-1, 0] or np.diff(motor).max() > 11 or
                 not np.isfinite(data[:, [1, 5]]).all(axis=1).any()):

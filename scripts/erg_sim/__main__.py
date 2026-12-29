@@ -1,4 +1,4 @@
-"""python -m scripts.erg_sim {fit,run,validate,table-ride,import-ptab,matrix} --help"""
+"""python -m scripts.erg_sim {fit,run,validate,table-ride,meter-ride,import-ptab,matrix} --help"""
 
 import argparse
 from dataclasses import asdict, replace
@@ -124,13 +124,33 @@ def main():
     ride.add_argument("--cadence-phase", type=float, default=0, help="time of first simulated CSC packet in seconds")
     ride.add_argument("--output", type=Path, default=ROOT/"test/output/table_ride")
     ride.add_argument("--no-plot", action="store_true")
+    meter = sub.add_parser("meter-ride", help="replay the pedal-controlled December 28 ride with combined CPS crank and power")
+    meter.add_argument("--log", type=Path, help="device log paired with --csv to import another meter ride")
+    meter.add_argument("--csv", type=Path, help="Watt-Studio recording paired with --log")
+    meter.add_argument("--table", type=Path, default=HERE/"profiles/tables/peloton_20261223.ptab", help="pre-ride power table")
+    meter.add_argument("--after-table", type=Path, help="post-ride export for scoring the final learned grid only")
+    meter.add_argument("--profile", type=Path, default=HERE/"profiles/peloton_20261223.json")
+    meter.add_argument("--firmware-root", type=Path, help="compile a comparison checkout with the same host adapter and motor")
+    meter.add_argument("--sensitivity", type=float, default=3)
+    meter.add_argument("--phases", type=float, nargs="+", default=[0], help="first CPS packet offsets in seconds, each in [0, 1)")
+    meter.add_argument("--noise-seed", type=int, help="enable the profile's correlated pedal noise with a repeatable seed")
+    meter.add_argument("--cadence-test", type=float, nargs=2, metavar=("START", "END"), help="separately score a cadence test (seconds)")
+    meter.add_argument("--output", type=Path, default=ROOT/"test/output/meter_ride")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    if args.command == "table-ride":
-        from .table_ride import validate_ride
+    if args.command in ("table-ride", "meter-ride"):
         if bool(args.log) != bool(args.csv):
             parser.error("Supply both --log and --csv, or neither")
-        print(json.dumps(validate_ride(args), indent=2))
+        if args.command == "meter-ride":
+            from .meter_ride import validate_meter_ride
+            if any(not 0 <= phase < 1 for phase in args.phases):
+                parser.error("Each CPS phase must be in [0, 1) seconds")
+            if args.cadence_test and not 0 <= args.cadence_test[0] < args.cadence_test[1] < np.inf:
+                parser.error("Cadence test needs finite, increasing start and end times")
+            print(json.dumps(validate_meter_ride(args), indent=2))
+        else:
+            from .table_ride import validate_ride
+            print(json.dumps(validate_ride(args), indent=2))
     elif args.command == "fit":
         data, alignment, events = import_reference(args.log, args.fit, args.output/"ride.csv")
         profile, prediction, baseline = fit_bike(data, args.train_fraction)

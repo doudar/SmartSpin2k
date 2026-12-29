@@ -79,10 +79,13 @@ inline unsigned long millis() { return clockMs; }
 
 class Bridge:
     def __init__(self, exe, log, position=7433, lo=0, hi=24482, speed=3500, sensitivity=5, min_watts=50,
-                 max_watts=2000, shift_step=1000, homed=True, packet_ingress=False, power_table=None, meter_table=None):
+                 max_watts=2000, shift_step=1000, homed=True, packet_ingress=False, power_table=None, meter_table=None, meter_crank=False):
         self.table_power = power_table is not None
         if self.table_power and meter_table is not None:
             raise ValueError("Choose either table power or meter feedback")
+        if meter_crank and meter_table is None:
+            raise ValueError("Combined pedal replay requires a saved meter table")
+        self.report_sensors = self.table_power or meter_crank
         saved = power_table if self.table_power else meter_table
         if saved is not None and not (packet_ingress and homed and lo == 0 and lo <= position <= hi):
             raise ValueError("A saved table requires packet ingress and homed travel from zero")
@@ -95,8 +98,10 @@ class Bridge:
             # lo/hi are saved homing limits; unhomed sessions ignore them.
             init = (f"I {round(position)} {round(lo)} {round(hi)} {speed} {sensitivity} {min_watts} "
                     f"{max_watts} {shift_step} {int(homed)}")
-            mode = " 1" if self.table_power else " 2" if meter_table is not None else ""
-            reply = self.exchange(init + mode)
+            if saved is not None:
+                mode = 1 if self.table_power else (3 if meter_crank else 2)
+                init += f" {mode}"
+            reply = self.exchange(init)
             self.motor_model = reply.pop() if reply[-1:] == ["SS2KStepper"] else "component"
             if reply[:2] != ["I", "1"] or len(reply) != (3 if saved is not None else 2):
                 raise RuntimeError("Bridge protocol version mismatch")
@@ -143,10 +148,10 @@ class Bridge:
             watts = cadence = mask = 0
             target = -1
         row = self.exchange(f"T {now_ms} {round(watts)} {round(cadence)} {mask} {target} {load}" + (f" {int(resistance)}" if resistance >= 0 else ""))
-        if row[0] != "T" or len(row) != (12 if self.table_power else 9):
+        if row[0] != "T" or len(row) != (12 if self.report_sensors else 9):
             raise RuntimeError(f"Malformed bridge reply: {row}")
-        if self.table_power:
-            self.table_watts, self.table_cadence, self.flywheel_f = map(float, row[9:])
+        if self.report_sensors:
+            self.firmware_watts, self.firmware_cadence, self.flywheel_f = map(float, row[9:])
         self.now_ms = now_ms
         return tuple(map(int, row[1:9]))
 

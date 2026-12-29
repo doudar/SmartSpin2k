@@ -86,13 +86,15 @@ def recorded_workout(events, duration):
     return Workout(segments), start
 
 
-def rise_peaks(trace, events):
+def rise_peaks(trace, events, *, min_rise=1, exclude=None):
     """Grade the initial peak, the following dip and the entire effort at the pedals."""
     groups = {}
     for i in range(1, len(events)):
         start, target = events[i]
         end = events[i+1, 0] if i+1 < len(events) else np.inf
-        if not 0 < events[i-1, 1] < target or end < start+5:
+        if events[i-1, 1] <= 0 or target-events[i-1, 1] < min_rise or end < start+5:
+            continue
+        if exclude is not None and exclude[0] <= start < exclude[1]:
             continue
         left, right, stop = np.searchsorted(trace[:, 0], [start, start+5, start+10])
         window = trace[left:right]
@@ -106,14 +108,15 @@ def rise_peaks(trace, events):
         # A truncated last interval has no known endpoint.
         if np.isfinite(end):
             effort = trace[left:np.searchsorted(trace[:, 0], end)]
-            if len(effort) == np.ceil(end)-np.ceil(start) and np.all(effort[:, 1] == target):
+            # A 1 Hz packet can have a fractional offset from the recorder clock.
+            if len(effort) == np.ceil(end-window[0, 0]) and np.all(effort[:, 1] == target):
                 means.append(effort[:, 2].mean())
     scores = {}
     for target, (peaks, recovery, means) in groups.items():
         worst = max(peaks, key=lambda row: row[2])
         scores[target] = {"efforts": len(peaks), "mean_peak_w": float(np.mean([row[2] for row in peaks])),
                           "peaks_below_target": sum(int(row[2] < int(target)) for row in peaks),
-                          "worst_peak_w": float(worst[2]), "time_s": int(worst[0]), "firmware_at_peak_w": float(worst[13]),
+                          "worst_peak_w": float(worst[2]), "time_s": float(worst[0]), "firmware_at_peak_w": float(worst[13]),
                           "cadence_at_peak_rpm": float(worst[3]), "firmware_cadence_at_peak_rpm": float(worst[14])}
         if recovery:
             scores[target]["following_5s"] = {"samples": len(recovery), "mean_w": float(np.mean(recovery)),

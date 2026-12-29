@@ -199,18 +199,22 @@ void delay(int ms) {
 
 int main() {
   std::string line;
-  bool initialized = false, rideStarted = false, tableImported = false, tablePower = false;
+  bool initialized = false, rideStarted = false, tableImported = false, tablePower = false, meterCrank = false;
+  const char* sensorProfile = "cps_csc";
   while (std::getline(std::cin, line)) {
     std::istringstream input(line);
     char op; input >> op;
     if (op == 'I') {
       int pos, lo, hi, speed, minWatts, maxWatts, shiftStep, homed; double sensitivity;
       if (initialized || !(input >> pos >> lo >> hi >> speed >> sensitivity >> minWatts >> maxWatts >> shiftStep >> homed)) return 2;
-      // 0 (or omitted) starts empty, 1 uses table power, 2 seeds a meter ride.
+      // 0 starts empty, 1 is table power, 2 seeds a CPS + CSC ride,
+      // 3 seeds a pedal ride with the crank data in the CPS packet.
       int tableMode = 0;
       input >> std::ws;
-      if (!input.eof() && (!(input >> tableMode) || tableMode < 0 || tableMode > 2)) return 2;
+      if (!input.eof() && (!(input >> tableMode) || tableMode < 0 || tableMode > 3)) return 2;
       tablePower = tableMode == 1;
+      meterCrank = tableMode == 3;
+      sensorProfile = tablePower ? "csc" : meterCrank ? "cps" : "cps_csc";
       if (tableMode && (!homed || lo != 0 || pos < lo || pos > hi)) return 2;
       initialized = true;
       userConfig->setPTab4Pwr(tablePower);
@@ -229,15 +233,15 @@ int main() {
       }
       // During a saved-table ride's lead-in the rider is already pedaling.
       // Hold the start position until the first real FTMS target selects ERG.
-      rtConfig->setFTMSMode(tablePower ? FitnessMachineControlPointProcedure::SetIndoorBikeSimulationParameters
-                                        : FitnessMachineControlPointProcedure::SetTargetPower);
+      rtConfig->setFTMSMode(tablePower || meterCrank ? FitnessMachineControlPointProcedure::SetIndoorBikeSimulationParameters
+                                                     : FitnessMachineControlPointProcedure::SetTargetPower);
       motor.setCurrentPosition(pos); motor.setSpeedInHz(speed);
       ss2k->currentPosition = ss2k->targetPosition = pos;
       rtConfig->setTargetIncline(pos);
       table.clearRuntime();
 #ifdef SS2K_PACKET_INGRESS
       userConfig->setPowerCorrectionFactor(1);
-      virtualBleConnect(tablePower ? "csc" : "cps_csc");
+      virtualBleConnect(sensorProfile);
 #else
       if (tableMode) return 2;
 #endif
@@ -253,7 +257,7 @@ int main() {
       disconnectVirtualBle();
       std::cout << "X 1\n" << std::flush;
     } else if (op == 'C') {
-      virtualBleConnect(tablePower ? "csc" : "cps_csc");
+      virtualBleConnect(sensorProfile);
       std::cout << "C 1\n" << std::flush;
     }
     else if (op == 'S') {
@@ -285,7 +289,7 @@ int main() {
     }
 #endif
     else if (op == 'T') {
-      if (tablePower && !tableImported) return 2;
+      if ((tablePower || meterCrank) && !tableImported) return 2;
       rideStarted = true;
       uint32_t now; int watts, cadence, fresh, target; double load;
       if (!(input >> now >> watts >> cadence >> fresh >> target >> load) || now < clockMs || now-clockMs > 1000) return 2;
@@ -323,7 +327,7 @@ int main() {
       std::cout << "T " << pulses << ' ' << motor.getCurrentPosition() << ' ' << motor.targetPosition() << ' '
                 << cells << ' ' << controller.isTableSeeking() << ' ' << rtConfig->watts.getTarget() << ' '
                 << rtConfig->getMinStep() << ' ' << rtConfig->getMaxStep();
-      if (tablePower) {
+      if (tablePower || meterCrank) {
         std::cout << ' ' << rtConfig->watts.getValue() << ' ' << rtConfig->cad.getValue();
 #if __has_include("FlywheelTemperature.h")
         std::cout << ' ' << table.flywheel.discCelsius(userConfig->getRoomTemperatureF()) * 1.8f + 32;

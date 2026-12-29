@@ -447,6 +447,8 @@ The primary accelerated ride comparison is `python -m scripts.erg_sim.compare --
 
 `python -m scripts.erg_sim table-ride` replays the December 23 Peloton calibration ride. Use `table-ride --holdout --cadence-period 1` and `scripts.erg_sim.pedals --holdout` for the independent December 27 ride with the same table. Keep the December 23 fit frozen for this comparison. Firmware receives only CSC crank packets and FTMS targets. Preserve missing readings and empty cells. Keep these checks in `test_erg_simulator*.py` for the native hook. See `docs/validation/table-power-2026-12-27.md`.
 
+`python -m scripts.erg_sim meter-ride` replays December 28 with crank events and watts in one CPS packet. The December 23 profile and table are inputs. The December 28 table is a post-ride result for scoring only. Use `scripts.erg_sim.pedals --meter` for fixed-table estimates on the original motor snapshots.
+
 Saved-table CLI runs use the production SS2KStepper planner with the host queue in `scripts/erg_sim/virtual_stepper.py`. Use `build(..., packet_ingress=True, timed_stepper=True)` on both sides of a saved-table comparison. The timed bridge returns upcoming pulses for the same plant interval. Empty-table comparisons retain the component model.
 
 `python -m scripts.erg_sim.pedals` evaluates `PredictedPedals.h` on the original 1 Hz snapshots. Use `table-ride --cadence-period 1` to test closed-loop table power and `run --meter-table <export>` for a saved table with independent power packets. A connected FTMS bike or active wired Peloton power disables pedal prediction. Wired resistance alone does not.

@@ -10,7 +10,7 @@ import numpy as np
 from .bikes import firmware_snapshot, load_ptab, travel_max
 from .bridge import ROOT
 from .calibrate import metrics
-from .reference import align_table_log, load_table_reference, read_log, table_recording
+from .reference import METER_RECORDING, align_table_log, load_table_reference, read_log, table_recording
 
 
 HERE = Path(__file__).resolve().parent
@@ -109,20 +109,24 @@ def compare(data, device, predictions, max_age, *, holdout=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--holdout", action="store_true", help="score the independent December 27 recording in full")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--holdout", action="store_true", help="score the independent December 27 recording in full")
+    source.add_argument("--meter", action="store_true", help="score the December 28 pedal ride, where reported watts are measured")
+    parser.add_argument("--table", type=Path, default=TABLE, help="evaluate a fixed table on the recorded positions")
     parser.add_argument("--reference", type=Path, help="override the recording and adjacent snapshot file")
     parser.add_argument("--log", type=Path, help="re-extract the device snapshots from the matching log")
     parser.add_argument("--output", type=Path, default=ROOT/"test/output/predicted_pedals")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    reference = args.reference or table_recording(args.holdout)
-    data, _ = load_table_reference(reference, holdout=args.holdout)
+    reference = args.reference or (METER_RECORDING if args.meter else table_recording(args.holdout))
+    data, _ = load_table_reference(reference, holdout=args.holdout, meter=args.meter)
     device_path = reference.with_suffix(".device.csv")
     if args.log:
         device_path = args.output/"snapshots.csv"
         np.savetxt(device_path, device_samples(args.log, data), fmt="%d", delimiter=",", header=FIELDS, comments="")
     device = load_device(device_path)
-    report, trace = compare(data, device, *predict(build(args.output), TABLE, device), holdout=args.holdout)
+    report, trace = compare(data, device, *predict(build(args.output), args.table, device), holdout=args.holdout or args.meter)
+    report.update(table=args.table.name, reported_source="measured pedals" if args.meter else "pTab4Pwr")
     payload = json.dumps(report, indent=2, allow_nan=False)
     (args.output/"validation.json").write_text(payload+"\n", encoding="utf-8")
     fields = "time_s,snapshot_age_ms,scored,pedal_w,reported_w,unsmoothed_w,lag_only_w,predicted_w,from_level_w"

@@ -60,6 +60,13 @@ using the same sparse table and the frozen December 23 fit. Repeat with
 arrive relative to the targets. Check the following five seconds and whole
 effort averages alongside peak power.
 
+Run `python -m scripts.erg_sim meter-ride` for the
+[December 28 ride with real pedals](validation/meter-power-2026-12-28.md).
+The virtual meter sends crank events and watts in the same CPS packet.
+The simulator starts from the earlier table and scores the learned grid
+against the later export. Use `--phases 0 .3 .9` to vary packet timing or
+`--noise-seed 27` to include repeatable meter noise.
+
 For workouts with a power meter, `run --meter-table bike.ptab` loads the
 table for ERG lookups and sends simulated Cycling Power and CSC packets.
 See the [simulator instructions](../scripts/erg_sim/README.md#replay-the-december-23-peloton-table-ride)

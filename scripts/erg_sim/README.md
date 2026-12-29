@@ -159,6 +159,48 @@ exclude these gaps and the following five seconds from scoring at recorded posit
 It needs observed start and end positions and accepts at most ten consecutive
 missing motor seconds.
 
+### Replay the December 28 ride with power meter pedals
+
+```sh
+python -m scripts.erg_sim meter-ride
+python -m scripts.erg_sim meter-ride --phases 0 .1 .2 .3 .4 .5 .6 .7 .8 .9 --output test/output/meter_phases
+python -m scripts.erg_sim meter-ride --noise-seed 27 --output test/output/meter_noise
+```
+
+The [measured pedal ride](../../docs/validation/meter-power-2026-12-28.md)
+uses one Cycling Power Measurement per second. Each packet carries watts,
+cumulative crank revolutions and last crank event time. A delayed packet
+retains all three fields. The separate CSC channel stays off. Cadence in
+`trace.csv` is the rider input, while `firmware_cadence_rpm` comes from the
+production crank decoder. Compare delivered `power_w` with `firmware_power_w`.
+Only delivery ticks produce rows. The `cadence` packet count refers to CSC.
+
+The bike profile and starting table come from December 23. The controller
+learns from the simulated meter, starting with the pedaling lead-in.
+The December 28 export scores the final table only. The default replay
+disables meter noise. Supply `--noise-seed` to use the profile's correlated
+noise. Each `--phases` value shifts the first CPS packet by that many seconds,
+rounded forward to a 20 ms tick. The default is zero. Only this phase compares
+individual samples directly to the recorder's whole seconds.
+Use `--firmware-root path/to/checkout` to compile a different controller
+against the same virtual motor, packet adapter and bike. The report groups
+the first five seconds, next five seconds and full effort for rises of at
+least 100 W outside the cadence test. Keep each revision's output separate.
+
+Find `validation.json` and the `replay_0`, `replay_1`, … directories under
+`test/output/meter_ride/` or the chosen output directory. To import a matching
+Watt-Studio recording, pass `--log ride.txt --csv ride.csv --table before.ptab`.
+Optionally supply `--after-table after.ptab` and `--cadence-test START END` in
+elapsed seconds. The importer accepts a single Assioma or numbered Power
+ANT+ pair and SmartTest DirCon channels. It preserves missing watts and
+fills at most two bracketed seconds of crank cadence. The import writes
+`reference.csv`, `reference.targets.csv` and `reference.device.csv`.
+
+For a fixed-table estimate at the recorded motor positions, use
+`python -m scripts.erg_sim.pedals --meter`. In this recording the `reported`
+series is measured power. Use `--table scripts/erg_sim/profiles/tables/peloton_20261228.ptab`
+with any of the three estimator recordings to assess the learned grid.
+
 ### Run other workouts with the saved table
 
 ```sh

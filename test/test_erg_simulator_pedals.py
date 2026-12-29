@@ -12,7 +12,7 @@ except ModuleNotFoundError as exc:
 
 from scripts.erg_sim import pedals
 from scripts.erg_sim.bridge import ROOT
-from scripts.erg_sim.reference import load_table_reference, table_recording
+from scripts.erg_sim.reference import METER_RECORDING, load_table_reference, table_recording
 
 
 class TestPredictedPedals(unittest.TestCase):
@@ -150,6 +150,30 @@ int main() {
             self.assertLess(rising["predicted"]["mae_w"], .85*rising["reported"]["mae_w"])
             self.assertLess(rising["predicted"]["mae_w"], rising["brake_lag_only"]["mae_w"])
         self.assertEqual(scores["all_330w_after_5s"]["predicted"]["samples"], 258)
+
+    def test_learned_table_transfers_to_earlier_rides(self):
+        # Fixed position/cadence replays. The new table is an outcome of the
+        # meter ride, so only the two earlier rides check transfer.
+        learned = pedals.TABLE.with_name("peloton_20261228.ptab")
+        for path, expected in ((table_recording(), 3600), (table_recording(True), 2243), (METER_RECORDING, 2399)):
+            data, _ = load_table_reference(path, holdout=path == table_recording(True), meter=path == METER_RECORDING)
+            device = pedals.load_device(path.with_suffix(".device.csv"))
+            before, after = [pedals.compare(data, device, *pedals.predict(self.exe, table, device), holdout=True)
+                             for table in (pedals.TABLE, learned)]
+            np.testing.assert_array_equal(before[1][:, 2], after[1][:, 2])  # Exactly the same graded samples.
+            old, new = [item[0]["scores"] for item in (before, after)]
+            self.assertEqual(new["whole_ride"]["predicted"]["samples"], expected)
+            self.assertLess(new["whole_ride"]["predicted"]["mae_w"], old["whole_ride"]["predicted"]["mae_w"])
+            if path == table_recording(True):
+                self.assertLess(new["all_330w_after_5s"]["predicted"]["mae_w"], 8)
+            if path == METER_RECORDING:
+                # Measured power is a comparator only. It must not drive the estimator.
+                device[:, 4] = 999
+                changed = pedals.predict(self.exe, learned, device)[0]
+                rows = after[1]
+                valid = rows[:, 2] == 1
+                index = np.searchsorted(device[:, 0], rows[valid, 0]*1000, side="right")-1
+                np.testing.assert_array_equal(changed[index, 2], rows[valid, 7])
 
     def test_device_only_replay_against_assioma(self):
         report, _ = pedals.compare(self.data, self.device, self.pred, self.age)

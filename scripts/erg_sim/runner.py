@@ -23,7 +23,7 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
         rider_mode="planned", progress=None, sleep=time.sleep, monotonic=time.monotonic,
         homed=True, firmware_position=None, min_watts=50, max_watts=1000, shift_step=1000,
         power_schedule=None, cadence_schedule=None, packet_ingress=False, connection_events=(), power_table=None,
-        control_start_s=0, meter_table=None):
+        control_start_s=0, meter_table=None, meter_crank=False):
     """initial_position is the bike's physical position (0 = minimum stop).
 
     Homed firmware shares that coordinate. Unhomed firmware boots at the
@@ -35,13 +35,17 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
     With a power_table export, only CSC crank packets reach the controller.
     The simulated pedal reports stay on the evaluation side of the bridge.
     A meter_table seeds the same grid for a CPS + CSC ride with normal learning.
+    With meter_crank the CPS packet carries both measurements. Report the
+    delivered pedal watts and decoded firmware state at each delivery tick.
     """
     table_power = power_table is not None
     if table_power and (power_schedule is not None or not packet_ingress or firmware_position is not None):
         raise ValueError("Table power needs CSC-only packet ingress, no power schedule or firmware position override")
     if meter_table is not None and firmware_position is not None:
         raise ValueError("A saved meter table needs matching physical and firmware positions")
-    if control_start_s and (not table_power or not 0 < control_start_s < workout.duration):
+    if meter_crank and (meter_table is None or not packet_ingress or cadence_schedule is not None):
+        raise ValueError("Combined pedals need a saved meter table, packet ingress and no separate cadence schedule")
+    if control_start_s and (not (table_power or meter_crank) or not 0 < control_start_s < workout.duration):
         raise ValueError("A pedaling lead-in requires a table ride with a later ERG start")
     if firmware_position is None:
         firmware_position = initial_position if homed else UNLIMITED_START_GEAR*shift_step
@@ -75,7 +79,9 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
     def acquire_power(at):
         nonlocal latest_sampled_power
         latest_sampled_power = bike.sample_power(at)
-        return encode_power(latest_sampled_power) if packet_ingress else latest_sampled_power
+        if not packet_ingress:
+            return latest_sampled_power
+        return encode_power(latest_sampled_power, crank if meter_crank else None)
     packet_rows = []
     events = dict(connection_events)
     if events and not packet_ingress:
@@ -84,7 +90,8 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
     started = monotonic()
     with Bridge(exe, output/"firmware.log", position=firmware_position, lo=config.min_position,
                 hi=config.max_position, sensitivity=sensitivity, min_watts=min_watts, max_watts=max_watts,
-                shift_step=shift_step, homed=homed, packet_ingress=packet_ingress, power_table=power_table, meter_table=meter_table) as bridge:
+                shift_step=shift_step, homed=homed, packet_ingress=packet_ingress, power_table=power_table,
+                meter_table=meter_table, meter_crank=meter_crank) as bridge:
         # The timed motor services packets at the start of [now, now+dt)
         # and returns pulses through the end. Legacy bridges tick at now.
         end_offset_ms = tick_ms if bridge.motor_model == "SS2KStepper" else 0
@@ -99,8 +106,9 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
                 if packet_ingress:
                     crank.advance(now, cadence)
                 power_samples = [] if table_power else power_channel.update(now, acquire_power)
-                cadence_samples = cadence_channel.update(now, encode_csc(crank) if packet_ingress else cadence)
-                fresh, cadence_fresh = bool(power_samples), bool(cadence_samples)
+                cadence_samples = [] if meter_crank else cadence_channel.update(now, encode_csc(crank) if packet_ingress else cadence)
+                fresh = bool(power_samples)
+                cadence_fresh = fresh if meter_crank else bool(cadence_samples)
                 if packet_ingress:
                     for characteristic, samples in ((0x2a63, power_samples), (0x2a5b, cadence_samples)):
                         for acquired, payload in samples:
@@ -118,15 +126,22 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
             result = bridge.tick(1000+stamp+end_offset_ms, held_power, held_cadence, fresh, command, bike.load,
                                  cadence_fresh=cadence_fresh, resistance=bike.resistance)
             pulses, counter, target, cells, seeking, effective_target, min_step, max_step = result
-            record = fresh_pedal_report if table_power else (fresh or asynchronous)
+            record = fresh or asynchronous
+            if table_power:
+                record = fresh_pedal_report
+            elif meter_crank:
+                record = fresh  # Never count a held measurement a second time.
             if record:
                 # The timed motor has already emitted the upcoming interval.
                 # Report both positions at the instant the rider was sampled.
                 start_counter = counter-pulses
                 lost = (start_counter-bike.position)-start_offset
-                evaluation = bike.filtered if asynchronous and not table_power else bike.power
-                telemetry = ((bridge.table_watts, bridge.table_cadence, bridge.flywheel_f) if table_power
-                             else (latest_sampled_power if asynchronous else bike.power, held_power))
+                if bridge.report_sensors:
+                    evaluation = held_power if meter_crank else bike.power
+                    telemetry = (bridge.firmware_watts, bridge.firmware_cadence, bridge.flywheel_f)
+                else:
+                    evaluation = bike.filtered if asynchronous else bike.power
+                    telemetry = (latest_sampled_power if asynchronous else bike.power, held_power)
                 motor_position = start_counter if end_offset_ms else counter
                 rows.append((now, watts, evaluation, cadence if asynchronous else bike.cadence, bike.position, motor_position, target,
                              cells, seeking, effective_target, min_step, max_step, lost, *telemetry))
@@ -170,7 +185,7 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
             writer.writerows(packet_rows)
     fields = ["time_s", "target_w", "power_w", "cadence_rpm", "physical_steps", "motor_steps", "command_steps", "learned_cells", "table_seeking", "effective_target_w",
               "min_step", "max_step", "lost_pulses"]
-    fields += (["firmware_power_w", "firmware_cadence_rpm", "firmware_flywheel_f"] if table_power
+    fields += (["firmware_power_w", "firmware_cadence_rpm", "firmware_flywheel_f"] if bridge.report_sensors
                else ["latest_acquired_sensor_power_w", "latest_delivered_sensor_power_w"])
     with (output/"trace.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f); writer.writerow(fields); writer.writerows(rows)
@@ -198,6 +213,11 @@ def run(workout, config, exe, output, *, seed=27, speed=0, tick_ms=20, sensitivi
         metadata.update(initial_table=Path(power_table).name, feedback="pTab4Pwr with CSC only",
                         power_evaluation_signal="independent simulated pedal reports")
         metadata["sensor_schedules"]["power"] = None
+    elif meter_crank:
+        metadata.update(initial_table=Path(meter_table).name, feedback="power meter with crank data in CPS", noise_w=config.noise_w,
+                        power_evaluation_signal="last delivered CPS watts on each delivery tick",
+                        sensor_timing="power and crank captured and delivered together on the power schedule")
+        metadata["sensor_schedules"]["cadence"] = None
     elif meter_table is not None:
         metadata.update(initial_table=Path(meter_table).name, feedback="power meter with CPS and CSC")
     return np.array(rows), metadata

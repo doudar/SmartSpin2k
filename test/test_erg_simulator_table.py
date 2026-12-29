@@ -1,4 +1,4 @@
-"""Peloton pedal reference and production pTab4Pwr over a cadence-only link."""
+"""Peloton pedal references, cadence-only table power and saved-table meter rides."""
 
 import csv
 from dataclasses import replace
@@ -16,8 +16,9 @@ except ModuleNotFoundError as exc:
 from scripts.erg_sim.bikes import load_ptab, profile_from_ptab, travel_max
 from scripts.erg_sim.bridge import Bridge, ROOT, build
 from scripts.erg_sim.calibrate import fit_pedals, metrics, predict_reference
+from scripts.erg_sim.meter_ride import AFTER_TABLE, CADENCE_TEST, grade_learning, grade_meter, replay_meter
 from scripts.erg_sim.model import Bike, BikeConfig, equilibrium
-from scripts.erg_sim.reference import TABLE_FIELDS, import_table_reference, load_table_reference, read_watt_studio, table_recording
+from scripts.erg_sim.reference import METER_RECORDING, TABLE_FIELDS, import_table_reference, load_table_reference, read_watt_studio, table_recording
 from scripts.erg_sim.runner import run
 from scripts.erg_sim.sampling import SensorSchedule
 from scripts.erg_sim.table_ride import recorded_workout, reference_predictions, replay, ride_metrics, rise_peaks
@@ -31,6 +32,60 @@ HOLDOUT = table_recording(True)
 
 
 class TestTableInputs(unittest.TestCase):
+    def test_meter_import_padded_uptime_and_numbered_ant_channels(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log, ride, cleaned = [Path(folder)/name for name in ("log.txt", "ride.csv", "clean.csv")]
+            header = ["Seconds", "Power #12345 [ANT+] · Cadence (rpm)", "Power #12345 [ANT+] · Power  (W)",
+                      "Power #12345 [ANT+] · Left power (W)", "Grupetto [BLE] · Power (W)",
+                      "SmartTest [DirCon] · Power (W)", "SmartTest [DirCon] · FTMS Cadence (rpm)"]
+            lines, rows = [], [",".join(header)]
+            for i in range(60):
+                watts = 100+(i*37) % 151
+                lines.append(f"[{10000+i*1000:6d}][E](Main): W={watts} C=85 H=167 G=8 R=50 P=9600->9600 FT=75")
+                if i == 12:
+                    lines.append("[ 22250][E](FTMS_SERVER): ERG Mode Target: 180")
+                if 5 <= i < 55:
+                    rows.append(f"{i-5},85,{'' if i == 10 else i},999,888,{'' if i == 9 else watts},85")
+            log.write_text("\n".join(lines), encoding="utf-8")
+            ride.write_text("\n".join(rows), encoding="utf-8")
+            info = import_table_reference(log, ride, cleaned, meter=True)
+            self.assertAlmostEqual(info["csv_start_device_seconds"], 15, places=3)
+            self.assertNotIn("12345", cleaned.read_text())
+            data, events = load_table_reference(cleaned, meter=True)
+            np.testing.assert_allclose(events, [[7.25, 180]])
+            self.assertEqual(data[0, 1], 5)
+            self.assertTrue(np.isnan(data[4, 6]) and np.isnan(data[5, 1]))
+            with self.assertRaisesRegex(ValueError, "columns"):
+                load_table_reference(cleaned, holdout=True)
+            ride.write_text(rows[0].replace("Power #12345", "Power #56789", 1), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unique ANT"):
+                read_watt_studio(ride, meter=True)
+
+    def test_measured_ride_is_a_separate_holdout(self):
+        data, events = load_table_reference(METER_RECORDING, meter=True)
+        self.assertEqual(len(data), 2595)
+        self.assertEqual(np.isnan(data[:, [1, 6, 7]]).sum(axis=0).tolist(), [168, 1, 40])
+        self.assertEqual(np.count_nonzero(events[:, 1]), 82)
+        score = grade_meter(data[:, 0], data[:, 1], data[:, 2], events, CADENCE_TEST)
+        self.assertEqual(score["erg"]["samples"], 2266)
+        self.assertEqual(score["outside_test_after_5s"]["samples"], 1736)
+        self.assertEqual(score["cadence_test"]["peak_w"], 586.5)
+        self.assertEqual(score["cadence_test"]["first_within_15w_s"], 8)
+        prediction, lag = reference_predictions(data, PROFILE)
+        pedaling = data[:, 2] >= 40
+        model, baseline = [metrics(data[pedaling, 1], values[pedaling]) for values in (prediction, lag)]
+        self.assertEqual(model["samples"], 2396)
+        self.assertLess(model["mae_w"], 7)
+        self.assertLess(model["mae_w"], .7*baseline["mae_w"])
+        self.assertAlmostEqual(prediction[1092], 586.5, delta=45)
+
+    def test_meter_peak_recovery_does_not_cross_a_new_target(self):
+        t = np.arange(6, dtype=float)
+        watts = np.array([105, 320, np.nan, 240, 200, 195])
+        report = grade_meter(t, watts, np.full(len(t), 85), np.array([[0, 200], [3.5, 195]]), (0, 6))
+        self.assertIsNone(report["cadence_test"]["first_within_15w_s"])
+        self.assertEqual(report["erg"]["samples"], 5)
+
     def test_peak_windows_do_not_include_the_next_interval(self):
         trace = np.zeros((25, 16))
         trace[:, 0] = np.arange(len(trace))
@@ -43,6 +98,11 @@ class TestTableInputs(unittest.TestCase):
         self.assertEqual(result["worst_peak_w"], 225)
         self.assertEqual(result["following_5s"], {"samples": 5, "mean_w": 195, "min_w": 195, "mae_w": 5})
         self.assertEqual(result["full_efforts"], {"efforts": 2, "mean_w": 216.25, "lowest_mean_w": 207.5})
+        trace[:, 0] -= .25
+        shifted = rise_peaks(trace, events, min_rise=100, exclude=(0, 6))["200"]
+        self.assertEqual(shifted["time_s"], 8.75)
+        self.assertEqual(shifted["full_efforts"]["efforts"], 1)
+        self.assertEqual(rise_peaks(trace, events, min_rise=101), {})
 
     def test_sources_alignment_gaps_and_redaction(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -439,6 +499,120 @@ class TestTableController(unittest.TestCase):
                     self.assertEqual(peak["full_efforts"]["efforts"], 10)
                     self.assertAlmostEqual(peak["full_efforts"]["mean_w"], target, delta=15)
                     self.assertGreater(peak["full_efforts"]["lowest_mean_w"], target-25)
+
+    def test_combined_pedals_replay_cadence_test_and_learn(self):
+        data, events = load_table_reference(METER_RECORDING, meter=True)
+        for phase in (0, .3):
+            output = self.folder/f"combined-{phase}"
+            scores, meta = replay_meter(data, events, PROFILE, TABLE, self.exe, output, phase=phase, test_window=CADENCE_TEST)
+            trace = np.loadtxt(output/"trace.csv", delimiter=",", skiprows=1)
+            self.assertEqual(meta["motor_model"], "SS2KStepper")
+            self.assertEqual(meta["packet_ingress_evidence"]["processed"], 2529)
+            self.assertEqual(meta["sensor_counts"]["cadence"]["acquired"], 0)
+            self.assertEqual(trace[0, 7], 99)
+            self.assertGreater(meta["power_table"]["supported_cells"], 99)
+            table = grade_learning(TABLE, AFTER_TABLE, output, PROFILE["bike"]["max_position"])
+            self.assertEqual((table["added"], table["revised"], table["removed"]), (5, 36, 0))
+            self.assertEqual(table["paired_revisions"], 36)
+            self.assertGreaterEqual(table["reproduced_additions"], 4)
+            self.assertLess(table["modeled_mae_steps"], .6*table["initial_mae_steps"])
+            lead = trace[:, 0] < 119.534
+            self.assertTrue((trace[lead, 4] == 9600).all())
+            np.testing.assert_array_equal(trace[:, 2], trace[:, 13])  # Report exactly the delivered meter watts.
+            np.testing.assert_array_equal(trace[:, 1], trace[:, 9])
+            self.assertFalse(trace[:, 12].any())
+            self.assertTrue(trace[:, 8].any())
+            self.assertLess(scores["outside_test_after_5s"]["mae_w"], 8)
+            rises = scores["rises_100w_outside_test"]
+            self.assertEqual({key: group["efforts"] for key, group in rises.items()}, {"315": 7, "325": 10, "330": 1})
+            self.assertLess(rises["325"]["worst_peak_w"], 390)
+            self.assertLess(rises["325"]["following_5s"]["mae_w"], 22)
+            self.assertAlmostEqual(scores["cadence_test"]["peak_w"], 586.5, delta=55)
+            self.assertLessEqual(scores["cadence_test"]["first_within_15w_s"], 9)
+            if not phase:
+                self.assertLess(scores["modeled_minus_recorded_pedals"]["mae_w"], 10)
+                self.assertLess(scores["estimated_flywheel_mae_f"], 1)
+                self.assertLess(scores["position_mae_steps"], 180)
+            else:
+                self.assertNotIn("modeled_minus_recorded_pedals", scores)
+            with (output/"sensor_packets.csv").open(newline="") as stream:
+                packets = list(csv.DictReader(stream))
+            self.assertEqual(len(packets), len(trace))
+            self.assertTrue(all(row["characteristic"] == "2a63" and row["payload_hex"].startswith("2000")
+                                and len(row["payload_hex"]) == 16 for row in packets))
+
+    def test_meter_replay_has_no_access_to_measured_power_or_motion(self):
+        data, events = load_table_reference(METER_RECORDING, meter=True)
+        original = data[:170].copy()
+        changed = original.copy()
+        changed[:, [1, 4, 6, 7, 8]] = 999
+        changed[1:, 3] = 22000
+        for tag, records in (("original", original), ("changed", changed)):
+            replay_meter(records, events, PROFILE, TABLE, self.exe, self.folder/tag)
+        for filename in ("sensor_packets.csv", "trace.csv", "power_table.json"):
+            self.assertEqual((self.folder/"original"/filename).read_bytes(), (self.folder/"changed"/filename).read_bytes())
+
+    def test_combined_meter_noise_is_optional_and_reproducible(self):
+        data, events = load_table_reference(METER_RECORDING, meter=True)
+        packets = []
+        for i, seed in enumerate((None, 27, 27)):
+            output = self.folder/f"noise-{i}"
+            _, meta = replay_meter(data[:130], events, PROFILE, TABLE, self.exe, output, noise_seed=seed)
+            self.assertEqual(meta["noise_w"], 0 if seed is None else PROFILE["bike"]["noise_w"])
+            packets.append((output/"sensor_packets.csv").read_bytes())
+        self.assertNotEqual(packets[0], packets[1])
+        self.assertEqual(packets[1], packets[2])
+
+    def test_combined_meter_freezes_both_fields_at_acquisition_and_drops_both_together(self):
+        cfg = replace(BikeConfig(**PROFILE["bike"]), noise_w=0)
+        workout = Workout([Segment(9, 135, 135)])
+        for name, delay, gaps in (("sent", 0, ()), ("delayed", .4, ((2, 5),))):
+            trace, meta = run(workout, cfg, self.exe, self.folder/name, packet_ingress=True, meter_table=TABLE, meter_crank=True,
+                              initial_position=11500, cadence_trace=np.array([[0, 78], [9, 109]]), control_start_s=8,
+                              power_schedule=SensorSchedule(1, latency_s=delay, dropouts=gaps))
+            with (self.folder/name/"sensor_packets.csv").open(newline="") as stream:
+                packets = {float(row["acquired_s"]): row["payload_hex"] for row in csv.DictReader(stream)}
+            if not delay:
+                reference = packets
+            else:
+                self.assertEqual(meta["sensor_counts"]["power"]["dropped"], 3)
+                np.testing.assert_allclose(trace[:, 0], [.4, 1.4, 5.4, 6.4, 7.4, 8.4])
+                self.assertEqual(packets, {t: value for t, value in reference.items() if not 2 <= t < 5})
+        with self.assertRaisesRegex(ValueError, "no separate cadence"):
+            run(workout, cfg, self.exe, self.folder/"invalid", packet_ingress=True, meter_table=TABLE, meter_crank=True,
+                cadence_schedule=SensorSchedule(1))
+
+    def test_combined_pedals_steady_and_delayed_acceleration(self):
+        # A single RPM of advance can precede a real surge. Ignoring it
+        # entirely caused ~500 W peaks with the 600 ms packet offset.
+        cfg = replace(BikeConfig(**PROFILE["bike"]), noise_w=0)
+        workout = Workout([Segment(90, 135, 135)] + [Segment(35, 355, 355), Segment(35, 135, 135)]*5)
+        starts = np.arange(5)*70+90
+        surge = [[0, 82]]
+        for start, rise in zip(starts, (8, 11, 14, 17, 20)):
+            surge.extend([[start-1, 82], [start+1, 83], [start+3, 82+rise], [start+6, 84+rise],
+                          [start+12, 82+.75*rise], [start+34.5, 82+.7*rise], [start+41, 82]])
+        for label, cadence, upper in (("steady", [[0, 82]], 365), ("delayed", surge, 460)):
+            trace, _ = run(workout, cfg, self.exe, self.folder/label, packet_ingress=True, meter_table=TABLE, meter_crank=True,
+                           initial_position=11500, sensitivity=3, shift_step=1200, cadence_trace=np.asarray(cadence),
+                           power_schedule=SensorSchedule(1, phase_s=.6))
+            for start in starts:
+                age = trace[:, 0]-start
+                early = trace[(age >= 0) & (age < 7), 2]
+                self.assertLess(early.max(), upper)
+                self.assertLess(np.abs(trace[(age >= 10) & (age < 35), 2]-355).mean(), 9)
+
+    def test_combined_meter_rejects_csc_even_after_reconnect(self):
+        with Bridge(self.exe, self.folder/"meter.log", packet_ingress=True, meter_table=TABLE, meter_crank=True, hi=29271) as bridge:
+            for reconnect in (False, True):
+                if reconnect:
+                    bridge.connection(False)
+                    bridge.connection(True)
+                with self.assertRaisesRegex(RuntimeError, "packet rejected"):
+                    bridge.notify(0x2a5b, b"\x02\0\0\0\0")
+                bridge.notify(0x2a63, b"\x20\0\xc8\0\1\0\0\x04")
+                bridge.tick(bridge.now_ms+20, 0, 0, False)
+                self.assertEqual(bridge.firmware_watts, 200)
 
     def test_meter_lookups_across_five_accelerations(self):
         self.check_meter_lookups(self.component, "component")
